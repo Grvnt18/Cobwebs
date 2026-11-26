@@ -1,0 +1,84 @@
+# Tools
+
+## ollee_probe.py
+
+Validates the protocol against real hardware with no Swift, Xcode or Apple
+device involved. Every frame is printed in hex, so when the watch disagrees you
+can see exactly where.
+
+Doing this first means a later failure in `OlleeLink` is a CoreBluetooth
+problem, not a protocol problem.
+
+### Setup
+
+```
+python3 -m venv venv && ./venv/bin/pip install bleak
+```
+
+Then use `./venv/bin/python` in place of `python3`. On SteamOS don't use
+`pacman` — the root filesystem is read-only and a venv in your home directory
+avoids the whole problem.
+
+### Before you start
+
+The watch holds **one** BLE link. Turn Bluetooth **off** on your phone, and
+**quit** the Ollee app rather than backgrounding it. If the probe gets no
+answer, that is almost always why.
+
+### The four steps
+
+```
+python3 ollee_probe.py selftest
+```
+Checks the framing against the same vectors the Swift suite asserts. Needs no
+watch and no bleak. Run it first: if this fails, nothing else is worth trying.
+
+```
+./venv/bin/python ollee_probe.py scan
+```
+Lists nearby devices strongest-first, flagging any that advertise the command
+channel, the Forge channel, or solicit ANCS. Read-only.
+
+```
+./venv/bin/python ollee_probe.py gatt AA:BB:CC:DD:EE:FF
+```
+Dumps every service and characteristic with its properties, reports the ATT
+MTU, and says whether the install and notification paths exist. Read-only.
+
+Watch for whether RX offers `write` (with response) or only
+`write-without-response` — `OlleeLink` assumes the former.
+
+```
+./venv/bin/python ollee_probe.py slots AA:BB:CC:DD:EE:FF
+```
+Probes `0x39`, then reads the name and version of Forge A–D. Read-only: the
+watch is not changed. If all four answer, the framing, CRC and reply
+convention are confirmed on hardware.
+
+```
+./venv/bin/python ollee_probe.py install AA:BB:CC:DD:EE:FF Faces/CoinFlip.js --slot B --name Coin
+```
+The first operation that **writes**. Runs the whole sequence: probe, read the
+version, bump it, set the name, set the version, stream 200-byte chunks.
+Refuses slots beyond A and B unless you pass `--force`, since the reference
+implementation only ever writes those two. `--strip` drops comments to fit the
+8158-byte limit (the emulator's Terser is authoritative; this is just enough
+for testing).
+
+```
+./venv/bin/python ollee_probe.py notify AA:BB:CC:DD:EE:FF "X Joe Rogan"
+```
+Writes a `CN` notification to the Forge channel and listens for anything the
+face sends back. The face must be loaded and listening for `E_BLE_RX`.
+`--raw` sends the text with no header, for faces with their own protocol.
+
+### What each step settles
+
+| Step | Answers |
+| --- | --- |
+| selftest | the framing here matches the Swift |
+| scan | whether the channels are advertised; ANCS solicitation |
+| gatt | both services exist; characteristic properties; MTU |
+| slots | framing, CRC and replies work on hardware; how many slots are real; whether the link is free |
+| install | the install targets are right, and chunk reassembly works |
+| notify | the notification path reaches a running face |

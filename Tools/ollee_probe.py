@@ -1,0 +1,500 @@
+#!/usr/bin/env python3
+"""Ollee Watch protocol prober.
+
+Validates the Cobwebs protocol against real hardware without Swift, Xcode or
+an Apple device in the way. Every frame is printed in hex, so when something
+disagrees you can see exactly what.
+
+    python3 ollee_probe.py scan
+    python3 ollee_probe.py gatt    AA:BB:CC:DD:EE:FF
+    python3 ollee_probe.py slots   AA:BB:CC:DD:EE:FF
+    python3 ollee_probe.py install AA:BB:CC:DD:EE:FF Faces/CoinFlip.js --slot B --name Coin
+    python3 ollee_probe.py notify  AA:BB:CC:DD:EE:FF "X Joe Rogan"
+
+scan, gatt and slots only read. install and notify write.
+
+The watch holds one link at a time: turn Bluetooth off on your phone first,
+and quit the Ollee app rather than backgrounding it.
+
+Needs bleak:  python3 -m venv venv && ./venv/bin/pip install bleak
+"""
+
+import argparse
+import asyncio
+import sys
+
+
+def _bleak():
+    """Imported on demand, so the framing and selftest work without bleak."""
+    try:
+        from bleak import BleakClient, BleakScanner
+    except ImportError:
+        sys.exit("bleak is not installed. Run:\n"
+                 "  python3 -m venv venv && ./venv/bin/pip install bleak\n"
+                 "then use ./venv/bin/python instead of python3.")
+    return BleakClient, BleakScanner
+
+# ---------------------------------------------------------------- constants
+
+NUS_SERVICE = "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
+NUS_RX      = "6e400002-b5a3-f393-e0a9-e50e24dcca9e"   # phone -> watch
+NUS_TX      = "6e400003-b5a3-f393-e0a9-e50e24dcca9e"   # watch -> phone
+FORGE_SERVICE = "c6fb0001-a37d-40ac-89be-887d25e1f5b3"
+FORGE_RX      = "c6fb0002-a37d-40ac-89be-887d25e1f5b3"
+FORGE_TX      = "c6fb0003-a37d-40ac-89be-887d25e1f5b3"
+ANCS_SERVICE  = "7905f431-b5ce-4e99-a40f-4b1e122d00d0"
+
+T_PROBE        = 0x39
+T_READ_NAME    = 0x3D
+T_SET_NAME     = 0x3E
+T_READ_VERSION = 0x3F
+T_SET_VERSION  = 0x40
+T_CHUNK        = 0x41
+
+SLOTS = ["A", "B", "C", "D"]
+MAX_SCRIPT = 8158
+CHUNK_BYTES = 200
+NAME_BYTES = 20
+FORGE_MAX_WRITE = 20
+
+# ------------------------------------------------------------------ framing
+
+def crc16(data: bytes) -> int:
+    """CRC-16/CCITT-FALSE: poly 0x1021, init 0xFFFF, no reflection, no xor-out."""
+    crc = 0xFFFF
+    for byte in data:
+        crc ^= (byte & 0xFF) << 8
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x1021) & 0xFFFF if crc & 0x8000 else (crc << 1) & 0xFFFF
+    return crc
+
+
+def frame(target: int, payload: bytes = b"") -> bytes:
+    """[len:2][AA][55][crc:2][0x02][target][payload], len = payload + 6."""
+    inner = bytes([0x02, target]) + payload
+    length = len(payload) + 6
+    check = crc16(inner)
+    return bytes([length >> 8 & 0xFF, length & 0xFF, 0xAA, 0x55,
+                  check >> 8 & 0xFF, check & 0xFF]) + inner
+
+
+def parse(buf: bytes):
+    """Return (target, payload, consumed) or (None, None, 0) if incomplete."""
+    if len(buf) < 8:
+        return None, None, 0
+    length = buf[0] << 8 | buf[1]
+    if not (6 <= length <= 600):
+        return None, None, -1          # implausible: resync
+    total = length + 2
+    if len(buf) < total:
+        return None, None, 0
+    if buf[2] != 0xAA or buf[3] != 0x55:
+        return None, None, -1
+    if crc16(buf[6:total]) != (buf[4] << 8 | buf[5]):
+        return None, None, -1
+    return buf[7], buf[8:total], total
+
+
+def hx(data: bytes) -> str:
+    return " ".join(f"{b:02x}" for b in data)
+
+
+def printable(data: bytes) -> str:
+    return "".join(chr(b) if 32 <= b < 127 else "." for b in data)
+
+# ------------------------------------------------------------------ session
+
+class Link:
+    """Request/reply on the command channel, with the reply buffered in order."""
+
+    def __init__(self, client, verbose=True):
+        self.client = client
+        self.verbose = verbose
+        self.buffer = bytearray()
+        self.frames = asyncio.Queue()
+        self.write_limit = FORGE_MAX_WRITE
+
+    def _on_notify(self, _sender, data: bytearray):
+        if self.verbose:
+            print(f"    <- notify {len(data):3d}B  {hx(bytes(data))}")
+        self.buffer += data
+        while True:
+            target, payload, used = parse(bytes(self.buffer))
+            if used == 0:
+                return
+            if used < 0:
+                # Bad length or CRC: drop a byte and try to resynchronise.
+                del self.buffer[0]
+                continue
+            del self.buffer[:used]
+            self.frames.put_nowait((target, bytes(payload)))
+
+    async def start(self):
+        await self.client.start_notify(NUS_TX, self._on_notify)
+        try:
+            self.write_limit = max(20, self.client.mtu_size - 3)
+        except Exception:
+            pass
+        print(f"  write limit {self.write_limit} bytes per GATT write")
+
+    async def request(self, target: int, payload: bytes = b"", timeout: float = 5.0):
+        out = frame(target, payload)
+        want = (target + 0x20) & 0xFF
+        if self.verbose:
+            print(f"  -> 0x{target:02X} {len(payload):3d}B payload  {hx(out)}")
+
+        while not self.frames.empty():
+            self.frames.get_nowait()
+
+        for start in range(0, len(out), self.write_limit):
+            await self.client.write_gatt_char(NUS_RX, out[start:start + self.write_limit],
+                                              response=True)
+        try:
+            while True:
+                got_target, got_payload = await asyncio.wait_for(self.frames.get(), timeout)
+                if got_target == want:
+                    print(f"  <- 0x{got_target:02X} ok  payload {hx(got_payload) or '(empty)'}"
+                          f"  {printable(got_payload)!r}" if got_payload else
+                          f"  <- 0x{got_target:02X} ok  (no payload)")
+                    return got_payload
+                print(f"  <- 0x{got_target:02X} (not the 0x{want:02X} expected, ignoring)")
+        except asyncio.TimeoutError:
+            print(f"  <- no reply to 0x{target:02X} within {timeout}s")
+            return None
+
+# ------------------------------------------------------------- subcommands
+
+async def cmd_scan(args):
+    _, BleakScanner = _bleak()
+    print(f"Scanning {args.seconds}s ...\n")
+    found = await BleakScanner.discover(timeout=args.seconds, return_adv=True)
+    if not found:
+        print("Nothing seen. Bluetooth on? Watch awake?")
+        return
+    rows = sorted(found.values(), key=lambda t: -t[1].rssi)
+    print(f"{'ADDRESS':<20} {'RSSI':>5}  NAME")
+    print("-" * 56)
+    for device, adv in rows:
+        name = adv.local_name or device.name or "(no name)"
+        marks = []
+        uuids = [u.lower() for u in (adv.service_uuids or [])]
+        if NUS_SERVICE in uuids:
+            marks.append("NUS")
+        if FORGE_SERVICE in uuids:
+            marks.append("FORGE")
+        if ANCS_SERVICE in uuids:
+            marks.append("ANCS-solicited")
+        suffix = ("  [" + ", ".join(marks) + "]") if marks else ""
+        print(f"{device.address:<20} {adv.rssi:>5}  {name}{suffix}")
+    print("\nThen: ollee_probe.py gatt <ADDRESS>")
+
+
+async def cmd_gatt(args):
+    BleakClient, _ = _bleak()
+    print(f"Connecting to {args.address} ...")
+    async with BleakClient(args.address, timeout=30.0) as client:
+        print("Connected.\n")
+        seen = {}
+        for service in client.services:
+            print(f"SERVICE {service.uuid}  {service.description or ''}")
+            for char in service.characteristics:
+                props = ",".join(char.properties)
+                print(f"  CHAR  {char.uuid}  [{props}]")
+                seen[char.uuid.lower()] = char.properties
+            print()
+
+        try:
+            print(f"ATT MTU: {client.mtu_size} "
+                  f"(so {client.mtu_size - 3} bytes usable per write)\n")
+        except Exception:
+            print("ATT MTU: not reported by this backend\n")
+
+        print("=" * 56)
+        print("VERDICT")
+        print("=" * 56)
+        checks = [
+            ("Command channel (install)", NUS_SERVICE, [NUS_RX, NUS_TX]),
+            ("Forge channel (notifications)", FORGE_SERVICE, [FORGE_RX, FORGE_TX]),
+        ]
+        services = {s.uuid.lower() for s in client.services}
+        for label, service, chars in checks:
+            present = service in services
+            print(f"{label}: {'PRESENT' if present else 'ABSENT'}")
+            for char in chars:
+                props = seen.get(char)
+                if props is None:
+                    print(f"  {char}  missing")
+                else:
+                    print(f"  {char}  [{','.join(props)}]")
+                    if char in (NUS_RX, FORGE_RX) and "write" not in props:
+                        print("    note: no write-with-response; the Swift "
+                              "transport needs .withoutResponse here")
+        print()
+        if NUS_SERVICE in services:
+            print("=> Install path is available. Next: ollee_probe.py slots <ADDRESS>")
+        else:
+            print("=> No command channel. Face installs are not possible on this "
+                  "firmware, and nothing else in Cobwebs' install path can work.")
+
+
+async def cmd_slots(args):
+    BleakClient, _ = _bleak()
+    print(f"Connecting to {args.address} ...")
+    async with BleakClient(args.address, timeout=30.0) as client:
+        print("Connected. Read-only: nothing on the watch is changed.\n")
+        link = Link(client, verbose=not args.quiet)
+        await link.start()
+
+        print("\n-- probe 0x39 --")
+        if await link.request(T_PROBE, b"", 5.0) is None:
+            print("\nNo answer. Something else holds the link: quit the Ollee app "
+                  "(do not just background it) and turn Bluetooth off on your phone.")
+            return
+
+        print("\n-- slots --")
+        for index, letter in enumerate(SLOTS):
+            print(f"\nForge {letter} (slot {index})")
+            name = await link.request(T_READ_NAME, bytes([index]), 3.0)
+            version = await link.request(T_READ_VERSION, bytes([index]), 4.0)
+            text = name.decode("ascii", "replace").strip() if name else "?"
+            if version and len(version) >= 2:
+                print(f"  => name {text!r}  version {version[0]}.{version[1]}")
+            else:
+                print(f"  => name {text!r}  version unknown")
+
+        print("\nIf all four answered, the framing, CRC and reply convention are "
+              "confirmed on hardware.")
+
+
+def strip_comments(source: str) -> str:
+    """Remove // comments and blank lines, leaving strings alone.
+
+    Not a real minifier. The emulator's Terser is authoritative; this only
+    gets a commented source under the watch's limit for testing.
+    """
+    out = []
+    for line in source.splitlines():
+        result, quote, index = [], None, 0
+        while index < len(line):
+            ch = line[index]
+            if quote:
+                result.append(ch)
+                if ch == "\\" and index + 1 < len(line):
+                    result.append(line[index + 1])
+                    index += 2
+                    continue
+                if ch == quote:
+                    quote = None
+            elif ch in "\"'":
+                quote = ch
+                result.append(ch)
+            elif ch == "/" and index + 1 < len(line) and line[index + 1] == "/":
+                break
+            else:
+                result.append(ch)
+            index += 1
+        text = "".join(result).rstrip()
+        if text.strip():
+            out.append(text)
+    return "\n".join(out) + "\n"
+
+
+async def cmd_install(args):
+    with open(args.file, "r", encoding="utf-8") as handle:
+        source = handle.read()
+
+    script = strip_comments(source) if args.strip else source
+    data = script.encode("utf-8")
+    print(f"{args.file}: {len(source.encode())} bytes source"
+          + (f", {len(data)} after stripping comments" if args.strip else ""))
+    if len(data) > MAX_SCRIPT:
+        sys.exit(f"Script is {len(data)} bytes, over the watch's {MAX_SCRIPT}. "
+                 "Try --strip, or minify it in the emulator.")
+
+    slot = SLOTS.index(args.slot.upper())
+    name = (args.name or args.file.split("/")[-1].rsplit(".", 1)[0])[:NAME_BYTES]
+    if not name.isascii():
+        sys.exit("Face names must be plain ASCII.")
+    chunks = (len(data) + CHUNK_BYTES - 1) // CHUNK_BYTES
+    print(f"Installing {name!r} to Forge {SLOTS[slot]} as {chunks} chunks\n")
+
+    if slot >= 2 and not args.force:
+        sys.exit(f"Slot {SLOTS[slot]} is beyond what the reference implementation "
+                 "writes (it only permits A and B). Pass --force if you mean it.")
+
+    BleakClient, _ = _bleak()
+    print(f"Connecting to {args.address} ...")
+    async with BleakClient(args.address, timeout=30.0) as client:
+        print("Connected.\n")
+        link = Link(client, verbose=not args.quiet)
+        await link.start()
+
+        print("\n-- probe --")
+        if await link.request(T_PROBE, b"", 5.0) is None:
+            sys.exit("No answer: something else holds the link.")
+
+        print("\n-- current version --")
+        current = await link.request(T_READ_VERSION, bytes([slot]), 4.0)
+        major, minor = (current[0], current[1]) if current and len(current) >= 2 else (1, 0)
+        if minor == 255:
+            major, minor = (255 if major == 255 else major + 1), 0
+        else:
+            minor += 1
+        print(f"  => installing as {major}.{minor}")
+
+        print("\n-- set name --")
+        padded = name.encode("ascii").ljust(NAME_BYTES, b" ")
+        if await link.request(T_SET_NAME, bytes([slot]) + padded, 5.0) is None:
+            sys.exit("The watch did not take the name.")
+
+        print("\n-- set version --")
+        if await link.request(T_SET_VERSION, bytes([slot, major, minor]), 5.0) is None:
+            sys.exit("The watch did not take the version.")
+
+        print(f"\n-- {chunks} chunks --")
+        for index in range(chunks):
+            piece = data[index * CHUNK_BYTES:(index + 1) * CHUNK_BYTES]
+            payload = bytes([0, index >> 8 & 0xFF, index & 0xFF,
+                             len(data) >> 8 & 0xFF, len(data) & 0xFF]) + piece
+            print(f"  chunk {index + 1}/{chunks} ({len(piece)}B)")
+            if await link.request(T_CHUNK, payload, 6.0) is None:
+                sys.exit(f"Chunk {index} was not acknowledged. "
+                         "Stopping: the slot now holds a partial face.")
+
+        print(f"\nDone. Press M on the watch to reach Forge {SLOTS[slot]}.")
+
+
+async def cmd_notify(args):
+    message = args.message.encode("ascii", "ignore")
+    if args.raw:
+        payload = message
+    else:
+        head = f"CN{min(4, max(0, args.tone))}{'1' if args.urgent else '0'}".encode("ascii")
+        payload = head + message[:FORGE_MAX_WRITE - len(head)]
+
+    print(f"Forge write: {hx(payload)}  {printable(payload)!r}  ({len(payload)} bytes)")
+    if len(payload) > FORGE_MAX_WRITE:
+        sys.exit(f"Over the {FORGE_MAX_WRITE}-byte limit for one Forge write.")
+
+    print(f"Connecting to {args.address} ...")
+    async with BleakClient(args.address, timeout=30.0) as client:
+        print("Connected.")
+
+        received = []
+
+        def on_tx(_sender, data: bytearray):
+            print(f"  <- face sent {hx(bytes(data))}  {printable(bytes(data))!r}")
+            received.append(bytes(data))
+
+        try:
+            await client.start_notify(FORGE_TX, on_tx)
+        except Exception as exc:
+            print(f"  (could not subscribe to the face's replies: {exc})")
+
+        await client.write_gatt_char(FORGE_RX, payload, response=True)
+        print("Written.")
+        await asyncio.sleep(args.wait)
+
+        print("\nThe face must be loaded and listening for E_BLE_RX. If nothing "
+              "happened, check it is on screen, or that init() calls "
+              "Ollee.subscribe(E_BLE_RX) for background delivery.")
+
+async def cmd_selftest(args):
+    """Check the framing against vectors the Swift suite also asserts."""
+    failures = 0
+
+    def check(label, condition):
+        nonlocal failures
+        print(("PASS " if condition else "FAIL ") + label)
+        if not condition:
+            failures += 1
+
+    check("CRC-16/CCITT-FALSE check value 0x29B1", crc16(b"123456789") == 0x29B1)
+    check("name-tag vector (independent implementation)",
+          frame(0x2F, b"Hello ") == bytes([0x00, 0x0C, 0xAA, 0x55, 0xC0, 0xC2,
+                                           0x02, 0x2F, 0x48, 0x65, 0x6C, 0x6C, 0x6F, 0x20]))
+    check("probe frame 0x39",
+          frame(T_PROBE) == bytes([0x00, 0x06, 0xAA, 0x55, 0xDC, 0x17, 0x02, 0x39]))
+    check("length field is payload + 6",
+          all((frame(T_CHUNK, b"Z" * n)[0] << 8 | frame(T_CHUNK, b"Z" * n)[1]) == n + 6
+              for n in (0, 1, 20, 200, 205)))
+    check("reply targets are request + 0x20",
+          all((t + 0x20) & 0xFF == r for t, r in
+              ((0x39, 0x59), (0x3D, 0x5D), (0x3E, 0x5E),
+               (0x3F, 0x5F), (0x40, 0x60), (0x41, 0x61))))
+
+    built = frame(0x5F, bytes([2, 7]))
+    check("round trip", parse(built) == (0x5F, bytes([2, 7]), len(built)))
+    check("bad CRC rejected", parse(built[:4] + b"\x00\x00" + built[6:])[2] == -1)
+    check("partial frame waits for more", parse(built[:-1])[2] == 0)
+    check("implausible length resynchronises",
+          parse(b"\xff\xff\x00\x00\x00\x00\x00\x00")[2] == -1)
+    check("8158 bytes is 41 chunks",
+          (MAX_SCRIPT + CHUNK_BYTES - 1) // CHUNK_BYTES == 41)
+    check("// inside a string survives stripping",
+          strip_comments('var u = "http://x"; // gone\n').strip() == 'var u = "http://x";')
+
+    print()
+    if failures:
+        print(f"{failures} check(s) failed: the framing here does not match the Swift.")
+        sys.exit(1)
+    print("Framing matches. Safe to go on to: scan, gatt, slots.")
+
+
+# -------------------------------------------------------------------- main
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Probe an Ollee Watch's BLE protocol.",
+        epilog="The watch holds one link: turn off phone Bluetooth and quit the Ollee app.",
+    )
+    parser.add_argument("--quiet", action="store_true", help="hide the frame-by-frame hex")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("selftest", help="check the framing; needs no watch and no bleak")
+    p.set_defaults(run=cmd_selftest)
+
+    p = sub.add_parser("scan", help="list nearby BLE devices (read-only)")
+    p.add_argument("--seconds", type=float, default=12.0)
+    p.set_defaults(run=cmd_scan)
+
+    p = sub.add_parser("gatt", help="dump services and characteristics (read-only)")
+    p.add_argument("address")
+    p.set_defaults(run=cmd_gatt)
+
+    p = sub.add_parser("slots", help="probe, then read every slot's name and version (read-only)")
+    p.add_argument("address")
+    p.set_defaults(run=cmd_slots)
+
+    p = sub.add_parser("install", help="install a face into a slot (writes)")
+    p.add_argument("address")
+    p.add_argument("file")
+    p.add_argument("--slot", default="B", choices=["A", "B", "C", "D", "a", "b", "c", "d"])
+    p.add_argument("--name", default=None, help="up to 20 ASCII characters")
+    p.add_argument("--strip", action="store_true", help="drop comments to fit the limit")
+    p.add_argument("--force", action="store_true", help="allow slots beyond A and B")
+    p.set_defaults(run=cmd_install)
+
+    p = sub.add_parser("notify", help="write to a running face's Forge channel (writes)")
+    p.add_argument("address")
+    p.add_argument("message")
+    p.add_argument("--tone", type=int, default=0)
+    p.add_argument("--urgent", action="store_true")
+    p.add_argument("--raw", action="store_true", help="send the text with no CN header")
+    p.add_argument("--wait", type=float, default=6.0, help="seconds to watch for a reply")
+    p.set_defaults(run=cmd_notify)
+
+    args = parser.parse_args()
+    try:
+        asyncio.run(args.run(args))
+    except KeyboardInterrupt:
+        print("\nInterrupted.")
+    except Exception as exc:
+        print(f"\nFailed: {type(exc).__name__}: {exc}")
+        print("\nIf this was a connection error, something else holds the link: "
+              "quit the Ollee app and turn Bluetooth off on your phone.")
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
