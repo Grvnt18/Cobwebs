@@ -82,6 +82,12 @@ public struct ForgeChannel {
         guard data.count <= ForgeChannel.maxWriteBytes else {
             throw OlleeError.forgeWriteTooLarge(bytes: data.count)
         }
+        try await write(raw: data)
+    }
+
+    /// Write bytes straight to the Forge characteristic. Used by the per-face
+    /// message types; prefer `send(_:)` with a typed message.
+    public func write(raw data: Data) async throws {
         try await transport.writeForge(data)
     }
 

@@ -1,5 +1,33 @@
 # Faces
 
+Cobwebs can install five faces, listed in `Catalogue.swift` with their
+settings. Three live here; two are fetched from their own repositories because
+they state no licence (see `thirdparty/NOTICE.md`).
+
+| Face | Author | Licence | Here? |
+| --- | --- | --- | --- |
+| Notifications | Cobwebs | — | yes |
+| Simple Notifications | cbnathanael | CC0-1.0 | yes |
+| Little Battery | cbnathanael | CC0-1.0 | yes |
+| Magic Eight Ball | cross3y3d | none stated | fetched |
+| Metronome Supreme | Elementarsatz | none stated | fetched |
+
+## How settings work
+
+None of these faces except `Notifications` and `Simple Notifications` has a
+runtime settings channel — a Forge face only receives bytes if it was written
+to listen for them. So Cobwebs applies settings by **rewriting named constants
+in the script before installing it**: `FaceParameter.patch` holds the exact
+text to find and a template to put in its place.
+
+Each anchor must match exactly once. If a face changes upstream and an anchor
+stops matching, `FaceCustomizer` throws rather than installing a script with
+settings silently ignored. `FaceCustomizer.validate` checks a source without
+rewriting it, and the test suite runs it against every bundled face.
+
+Settings with no patch are pushed over BLE while the face runs, so they change
+without reinstalling.
+
 Forge watchfaces that pair with the Cobwebs app. Load one in the
 [Forge emulator](https://github.com/olleewatch/forge_emulator) with **Load
 file**, then install it to Forge A or B.

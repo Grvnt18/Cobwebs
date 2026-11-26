@@ -38,7 +38,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
-      - run: node --check Faces/Notifications.js
+      - run: |
+          for f in Faces/*.js Faces/thirdparty/*.js; do
+            echo "checking $f"
+            node --check "$f"
+          done
       - name: Check the script fits the watch
         run: |
           size=$(sed 's|//.*||' Faces/Notifications.js | tr -d ' \t\n' | wc -c)

@@ -23,7 +23,10 @@ public actor WatchSession {
     private var reassembler = Reassembler()
     private var pending: (replyTarget: UInt8, seq: Int, continuation: CheckedContinuation<Frame, Error>)?
     private var waitSeq = 0
-    private var consumer: Task<Void, Never>?
+    /// Holds the notification consumer. A `let` of a Sendable box, so the
+    /// non-isolated initialiser can set it up without touching actor state —
+    /// which is a warning today and an error under Swift 6.
+    private let consumer = TaskBox()
 
     public init(transport: WatchTransport) {
         self.transport = transport
@@ -37,15 +40,11 @@ public actor WatchSession {
         let continuation = sink!
         transport.setNotifyHandler { data in continuation.yield(data) }
 
-        consumer = Task { [weak self] in
+        consumer.task = Task { [weak self] in
             for await data in stream {
                 await self?.receive(data)
             }
         }
-    }
-
-    deinit {
-        consumer?.cancel()
     }
 
     private func receive(_ data: Data) {
@@ -100,5 +99,15 @@ public actor WatchSession {
     /// Clear any buffered partial frame. Worth doing before starting a sequence.
     public func resetStream() {
         reassembler.reset()
+    }
+}
+
+
+/// Owns a long-lived Task and cancels it when the owner goes away.
+final class TaskBox: @unchecked Sendable {
+    var task: Task<Void, Never>?
+
+    deinit {
+        task?.cancel()
     }
 }

@@ -10,7 +10,7 @@ platforms. The app layer supplies a CoreBluetooth transport.
 
 ## Status
 
-Protocol layer and notification pipeline written. **49 tests passing on Swift
+Protocol layer and notification pipeline written. **65 tests passing on Swift
 5.10.1 / Linux.** The CoreBluetooth layer is not yet compiled and nothing has
 touched a real watch — see Caveats.
 
@@ -87,6 +87,20 @@ and label appear. See `Faces/README.md` for the wire protocol.
 The trigger fires on iMessage and SMS only — iOS ships no general notification
 trigger, so WhatsApp, Slack and email can't drive it.
 
+## Faces and settings
+
+`Catalogue` lists the installable faces with typed, range-checked settings:
+Cobwebs' own Notifications, plus Simple Notifications and Little Battery (CC0,
+shipped in `Faces/thirdparty/`) and Magic Eight Ball and Metronome Supreme
+(no licence stated, so fetched from their own repositories rather than
+redistributed).
+
+Most of these faces have no runtime settings channel, so `FaceCustomizer`
+applies settings by rewriting named constants in the script before install.
+Anchors must match exactly once or it throws, which keeps an upstream change
+from silently producing a face whose settings do nothing. See
+`Faces/README.md`.
+
 ## Usage
 
 ```swift
@@ -112,7 +126,7 @@ across several GATT operations is fine — the watch reassembles the stream.
 swift test
 ```
 
-49 tests, green on Swift 5.10.1. CI runs them on Linux and macOS, type-checks
+65 tests, green on Swift 5.10.1. CI runs them on Linux and macOS, type-checks
 the iOS-only targets with xcodebuild, and checks the watchface still parses and
 fits the watch's script limit.
 
