@@ -9,7 +9,14 @@ import Foundation
 public enum Catalogue {
 
     public static var all: [FaceDefinition] {
-        [notifications, simpleNotifications, littleBattery, magicEightBall, metronomeSupreme]
+        [notifications, metronome, coinFlip,
+         simpleNotifications, littleBattery,
+         magicEightBall, metronomeSupreme]
+    }
+
+    /// Faces Cobwebs wrote, so they can be shipped and changed freely.
+    public static var own: [FaceDefinition] {
+        [notifications, metronome, coinFlip]
     }
 
     public static func face(id: String) -> FaceDefinition? {
@@ -83,6 +90,118 @@ public enum Catalogue {
         notes: [
             "Background alerts need the watch's Bluetooth left on.",
             "Settings live in the watch's RAM, so they are pushed again on reconnect.",
+        ]
+    )
+
+    public static let metronome = FaceDefinition(
+        id: "cobwebs.metronome",
+        name: "Metronome",
+        summary: "Tempo, bar accent and subdivision, with tap tempo on tilt.",
+        author: "Cobwebs",
+        repository: "https://github.com/Grvnt18/Cobwebs",
+        license: nil,
+        source: .bundled(path: "Faces/Metronome.js"),
+        parameters: [
+            FaceParameter(
+                key: "startBpm",
+                title: "Starting tempo",
+                help: "The tempo the face opens at.",
+                kind: .integer(range: 20...300, unit: "bpm"),
+                defaultValue: .integer(120),
+                patch: SourcePatch(find: "var bpm = 120;", template: "var bpm = {value};")
+            ),
+            FaceParameter(
+                key: "startBeats",
+                title: "Beats per bar",
+                help: "Where the accent falls. 1 accents nothing.",
+                kind: .integer(range: 1...16, unit: "beats"),
+                defaultValue: .integer(4),
+                patch: SourcePatch(find: "var beats = 4;", template: "var beats = {value};")
+            ),
+            FaceParameter(
+                key: "startSubdivision",
+                title: "Subdivision",
+                help: "Clicks per beat.",
+                kind: .integer(range: 1...4, unit: nil),
+                defaultValue: .integer(1),
+                patch: SourcePatch(find: "var sub = 1;", template: "var sub = {value};")
+            ),
+            FaceParameter(
+                key: "minBpm",
+                title: "Slowest tempo",
+                help: "Lower end of the range the buttons cover.",
+                kind: .integer(range: 10...200, unit: "bpm"),
+                defaultValue: .integer(20),
+                patch: SourcePatch(find: "var MIN_BPM = 20;", template: "var MIN_BPM = {value};")
+            ),
+            FaceParameter(
+                key: "maxBpm",
+                title: "Fastest tempo",
+                help: "Upper end of the range the buttons cover.",
+                kind: .integer(range: 60...400, unit: "bpm"),
+                defaultValue: .integer(300),
+                patch: SourcePatch(find: "var MAX_BPM = 300;", template: "var MAX_BPM = {value};")
+            ),
+            FaceParameter(
+                key: "maxBeats",
+                title: "Most beats per bar",
+                help: "How far the beats field counts before wrapping.",
+                kind: .integer(range: 2...32, unit: "beats"),
+                defaultValue: .integer(16),
+                patch: SourcePatch(find: "var MAX_BEATS = 16;", template: "var MAX_BEATS = {value};")
+            ),
+            FaceParameter(
+                key: "maxSubdivision",
+                title: "Most subdivisions",
+                help: "How far the subdivision field counts before wrapping.",
+                kind: .integer(range: 2...8, unit: nil),
+                defaultValue: .integer(4),
+                patch: SourcePatch(find: "var MAX_SUB = 4;", template: "var MAX_SUB = {value};")
+            ),
+            FaceParameter(
+                key: "repeatMs",
+                title: "Hold repeat rate",
+                help: "How fast a field steps while you hold L.",
+                kind: .integer(range: 60...500, unit: "ms"),
+                defaultValue: .integer(140),
+                patch: SourcePatch(find: "var REPEAT_MS = 140;", template: "var REPEAT_MS = {value};")
+            ),
+            FaceParameter(
+                key: "repeatFastMs",
+                title: "Accelerated repeat rate",
+                help: "The faster rate a long hold speeds up to.",
+                kind: .integer(range: 20...200, unit: "ms"),
+                defaultValue: .integer(60),
+                patch: SourcePatch(find: "var REPEAT_FAST_MS = 60;", template: "var REPEAT_FAST_MS = {value};")
+            ),
+            FaceParameter(
+                key: "tapMin",
+                title: "Taps to set tempo",
+                help: "How many tilts in time before tap tempo takes effect.",
+                kind: .integer(range: 2...6, unit: "taps"),
+                defaultValue: .integer(3),
+                patch: SourcePatch(find: "var TAP_MIN = 3;", template: "var TAP_MIN = {value};")
+            ),
+        ],
+        notes: [
+            "Opens silent. Press A to start it.",
+            "Tilt is tap tempo, and optional: the buttons set everything.",
+            "A running metronome needs a fast timer, which costs battery. It stops on exit and never runs in the background.",
+        ]
+    )
+
+    public static let coinFlip = FaceDefinition(
+        id: "cobwebs.coin-flip",
+        name: "Coin Flip",
+        summary: "Press a button for heads or tails.",
+        author: "Cobwebs",
+        repository: "https://github.com/Grvnt18/Cobwebs",
+        license: nil,
+        source: .bundled(path: "Faces/CoinFlip.js"),
+        parameters: [],
+        notes: [
+            "Nothing to configure.",
+            "Either button flips; triple tap does the same.",
         ]
     )
 

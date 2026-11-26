@@ -18,15 +18,32 @@ final class CatalogueTests: XCTestCase {
 
     func testCatalogueIsWellFormed() {
         let all = Catalogue.all
-        XCTAssertEqual(all.count, 5)
+        XCTAssertEqual(all.count, 7)
         XCTAssertEqual(Set(all.map(\.id)).count, all.count, "ids must be unique")
         for face in all {
             XCTAssertFalse(face.name.isEmpty)
             XCTAssertFalse(face.summary.isEmpty)
-            XCTAssertFalse(face.parameters.isEmpty, "\(face.id) has no settings")
             XCTAssertEqual(Set(face.parameters.map(\.key)).count, face.parameters.count,
                            "\(face.id) has duplicate parameter keys")
             XCTAssertNotNil(Catalogue.face(id: face.id))
+        }
+    }
+
+    /// A face with nothing worth configuring is allowed to say so.
+    func testAFaceMayHaveNoSettings() {
+        XCTAssertTrue(Catalogue.coinFlip.parameters.isEmpty)
+        XCTAssertTrue(Catalogue.coinFlip.defaultValues.isEmpty)
+        XCTAssertEqual(Catalogue.coinFlip.notes.first, "Nothing to configure.")
+    }
+
+    /// Our own faces are the ones we can ship and change.
+    func testOwnFacesAreAllBundled() {
+        for face in Catalogue.own {
+            XCTAssertEqual(face.author, "Cobwebs")
+            guard case .bundled = face.source else {
+                return XCTFail("\(face.id) should ship with Cobwebs")
+            }
+            XCTAssertTrue(face.isRedistributable)
         }
     }
 

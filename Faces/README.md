@@ -1,12 +1,14 @@
 # Faces
 
-Cobwebs can install five faces, listed in `Catalogue.swift` with their
-settings. Three live here; two are fetched from their own repositories because
+Cobwebs can install seven faces, listed in `Catalogue.swift` with their
+settings. Five live here; two are fetched from their own repositories because
 they state no licence (see `thirdparty/NOTICE.md`).
 
 | Face | Author | Licence | Here? |
 | --- | --- | --- | --- |
 | Notifications | Cobwebs | — | yes |
+| Metronome | Cobwebs | — | yes |
+| Coin Flip | Cobwebs | — | yes |
 | Simple Notifications | cbnathanael | CC0-1.0 | yes |
 | Little Battery | cbnathanael | CC0-1.0 | yes |
 | Magic Eight Ball | cross3y3d | none stated | fetched |
@@ -96,3 +98,50 @@ The idea of encoding a beep pattern as one letter per beep, with the letter
 giving the gap, is taken from `SimpleNotifications.js` in
 [cbnathanael/OlleeTasker](https://github.com/cbnathanael/OlleeTasker). The code
 here is independent.
+
+
+## Metronome.js
+
+Tempo, bar accent and subdivision, from the two buttons alone.
+
+| Input | Does |
+| --- | --- |
+| **A** | Start / stop |
+| **A** hold | Next field: tempo, beats per bar, subdivision |
+| **L** | Step the selected field up one, wrapping at the top |
+| **L** hold | Keep stepping, accelerating after a moment |
+| **Tilt** | Tap tempo — tilt in time three or more times |
+
+Main digits show the tempo and the beat within the bar (`120  3`); the day
+digit shows the selected field (1 tempo, 2 beats, 3 subdivision); LAP is lit
+while running and the colon marks the first subdivision of each beat.
+
+The accent on beat one is `Ollee.beep()` and the other clicks are
+`Ollee.beepShort()`, because the watch has two beep lengths and no pitch
+control.
+
+It opens **silent** — press A to start. Tap tempo is timed from the clock
+rather than `button()`'s `millis`, which stops while the watch sleeps. Tilt is
+a shortcut only: every setting is reachable with the buttons, since a user can
+turn gestures off.
+
+A running metronome needs a fast timer, which is the one case where that is the
+feature rather than a mistake. It stops on `exit()` and never runs in the
+background.
+
+## CoinFlip.js
+
+Heads or tails. Nothing to configure.
+
+| Input | Does |
+| --- | --- |
+| **A** | Flip |
+| **L** | Flip |
+| **Tap** | Flip |
+
+A short spin plays before the result, then a beep. The outcome comes from
+`Ollee.hwRand()`. The result stays on screen when you leave and come back.
+
+`HEAdS` and `tAILS` are spelled for a segment LCD — H, E, A, d, S, t, I and L
+all read cleanly. Check the emulator's **Character set** panel before changing
+them, since digit positions 4 and 6 remap some characters.
