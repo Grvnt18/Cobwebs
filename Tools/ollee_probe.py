@@ -399,6 +399,45 @@ async def cmd_notify(args):
               "happened, check it is on screen, or that init() calls "
               "Ollee.subscribe(E_BLE_RX) for background delivery.")
 
+async def cmd_raw(args):
+    """Send any target with any payload and show the reply.
+
+    The instrument for testing a command byte the moment a capture reveals
+    one. Unknown targets are not necessarily safe: see the warning in
+    Docs/device-settings.md before guessing.
+    """
+    BleakClient, _ = _bleak()
+    target = int(args.target, 16)
+    payload = bytes.fromhex(args.payload.replace(" ", "")) if args.payload else b""
+    if not 0 <= target <= 0xFF:
+        sys.exit("Target must be one byte.")
+
+    print(f"target 0x{target:02X}, payload {hx(payload) or '(empty)'} "
+          f"({len(payload)} bytes), expecting a reply on 0x{(target + 0x20) & 0xFF:02X}")
+    print(f"frame: {hx(frame(target, payload))}\n")
+
+    if not args.yes:
+        answer = input("An unknown target may do anything. Send it? [y/N] ")
+        if answer.strip().lower() != "y":
+            sys.exit("Not sent.")
+
+    print(f"\nConnecting to {args.address} ...")
+    async with BleakClient(args.address, timeout=30.0) as client:
+        print("Connected.\n")
+        link = Link(client, verbose=True)
+        await link.start()
+        reply = await link.request(target, payload, args.timeout)
+        print()
+        if reply is None:
+            print(f"No reply on 0x{(target + 0x20) & 0xFF:02X}. Either the target is "
+                  "unused, it needs a payload it did not get, or it answers elsewhere.")
+        else:
+            print(f"Reply payload: {hx(reply) or '(empty)'}")
+            if reply:
+                print(f"As text: {printable(reply)!r}")
+                print(f"As bytes: {list(reply)}")
+
+
 async def cmd_selftest(args):
     """Check the framing against vectors the Swift suite also asserts."""
     failures = 0
@@ -450,6 +489,14 @@ def main():
     )
     parser.add_argument("--quiet", action="store_true", help="hide the frame-by-frame hex")
     sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("raw", help="send an arbitrary target and payload (writes)")
+    p.add_argument("address")
+    p.add_argument("target", help="one byte in hex, e.g. 3d")
+    p.add_argument("payload", nargs="?", default="", help="hex bytes, e.g. '00 01'")
+    p.add_argument("--timeout", type=float, default=4.0)
+    p.add_argument("--yes", action="store_true", help="skip the confirmation")
+    p.set_defaults(run=cmd_raw)
 
     p = sub.add_parser("selftest", help="check the framing; needs no watch and no bleak")
     p.set_defaults(run=cmd_selftest)

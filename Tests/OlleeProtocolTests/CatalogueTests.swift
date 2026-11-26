@@ -217,3 +217,57 @@ final class TaskerMessageTests: XCTestCase {
         }
     }
 }
+
+final class DeviceSettingsTests: XCTestCase {
+
+    func testEverySettingIsWellFormed() {
+        XCTAssertEqual(DeviceSettings.all.count, 29)
+        XCTAssertEqual(Set(DeviceSettings.all.map(\.key)).count, 29, "keys must be unique")
+        for setting in DeviceSettings.all {
+            XCTAssertFalse(setting.title.isEmpty)
+            XCTAssertFalse(setting.help.isEmpty)
+            XCTAssertNotNil(DeviceSettings.setting(key: setting.key))
+        }
+    }
+
+    func testEverySectionHasSettings() {
+        for section in DeviceSetting.Section.allCases {
+            XCTAssertFalse(DeviceSettings.inSection(section).isEmpty, "\(section) is empty")
+        }
+    }
+
+    /// Only the name tag has a command. If this starts failing, a capture
+    /// session has borne fruit and the count needs updating.
+    func testOnlyTheNameTagIsImplemented() {
+        XCTAssertEqual(DeviceSettings.implemented.map(\.key), ["nameTag"])
+        XCTAssertEqual(DeviceSettings.setting(key: "nameTag")?.command, 0x2F)
+        XCTAssertEqual(DeviceSettings.pending.count, 28)
+    }
+
+    /// No setting may claim a command the Forge install path already uses.
+    func testNoSettingCollidesWithTheInstallCommands() {
+        let reserved: Set<UInt8> = [
+            Target.probe, Target.readName, Target.setName,
+            Target.readVersion, Target.setVersion, Target.chunk,
+        ]
+        for setting in DeviceSettings.implemented {
+            XCTAssertFalse(reserved.contains(setting.command!),
+                           "\(setting.key) collides with an install command")
+        }
+    }
+
+    func testChoicesMarkedIncompleteCarryOnlyWhatWasSeen() {
+        guard case let .choice(options, _, complete)? =
+                DeviceSettings.setting(key: "backlightBrightness")?.kind else {
+            return XCTFail("expected a choice")
+        }
+        XCTAssertFalse(complete, "only the current value has been observed")
+        XCTAssertEqual(options, ["Max"])
+
+        guard case let .choice(_, _, timeComplete)? =
+                DeviceSettings.setting(key: "timeFormat")?.kind else {
+            return XCTFail("expected a choice")
+        }
+        XCTAssertTrue(timeComplete, "the stock app states all three")
+    }
+}

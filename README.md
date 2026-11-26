@@ -101,6 +101,18 @@ Anchors must match exactly once or it throws, which keeps an upstream change
 from silently producing a face whose settings do nothing. See
 `Faces/README.md`.
 
+## Device settings
+
+`DeviceSettings` models the 29 settings the stock app's Device Settings screen
+controls, grouped as it groups them, with their types and value domains.
+
+**One of the 29 has a known command** (the name tag, `0x2F`). The rest are
+modelled but not writable: their target bytes are undiscovered. See
+`Docs/device-settings.md` for what is known about the command space, the
+capture plan to fill it in, and the open question of whether settings are
+written one per command or as a single block — which changes the
+implementation substantially.
+
 ## Usage
 
 ```swift
