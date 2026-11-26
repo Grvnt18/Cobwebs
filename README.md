@@ -10,8 +10,15 @@ platforms. The app layer supplies a CoreBluetooth transport.
 
 ## Status
 
-Protocol layer written, with unit tests. **Not yet run against a real watch, and
-not yet compiled** — see Caveats.
+Protocol layer and notification pipeline written, with unit tests. **Not yet run
+against a real watch, and the Swift is not yet compiled** — see Caveats.
+
+Two independent channels:
+
+| Channel | Service | Use |
+| --- | --- | --- |
+| Nordic UART | `6E400001-…` | Framed command channel. Installing faces, reading slots |
+| Forge | `C6FB0001-…` | Unframed byte pipe to a running face. Notifications |
 
 ## The protocol
 
@@ -51,6 +58,33 @@ Slots are `0…3` = Forge A/B/C/D. Scripts cap at 8158 bytes, which is 41 chunks
 
 Install order: probe, read version, bump the minor, set name, set version, then
 stream chunks.
+
+## Notifications
+
+iOS gives no third-party app access to other apps' notifications, so Cobwebs
+can't mirror them the way an Android companion does. What works instead is the
+iOS **Message** personal automation trigger (Shortcuts, Automation, Create
+Personal Automation, Message), set to Run Immediately with running-when-locked
+allowed. It calls the `SendToOllee` App Intent, which pushes a label to
+`Faces/Notifications.js` over the Forge channel.
+
+```
+Message arrives -> Shortcuts automation -> SendToOllee intent
+               -> Forge write C6FB0002 -> Notifications.js -> beep, flash, label
+```
+
+App names are abbreviated on the phone (`Gmail` -> `GML`, `Messenger` -> `TXT`,
+`Snapchat` -> `SNAP`) so more of the sender fits the 16-character label budget.
+The table is toggleable and overridable per app; unknown apps fall back to their
+first four letters. See `AppAbbreviations`.
+
+Alert behaviour is configurable through `AlertSettings`: five beep-pattern
+slots, repeat cycles, LED flash count and length, scroll speed, how many cycles
+before the display returns to idle, and whether the beeps finish before the LED
+and label appear. See `Faces/README.md` for the wire protocol.
+
+The trigger fires on iMessage and SMS only — iOS ships no general notification
+trigger, so WhatsApp, Slack and email can't drive it.
 
 ## Usage
 
@@ -96,6 +130,11 @@ timeouts.
   overwrite.
 - Installing while the Ollee app is connected will fail at the probe: the watch
   holds one link at a time.
+- `Faces/Notifications.js` **has** been exercised, against a mock watch in
+  JavaScript: alerts, scrolling, the 3-slot ring buffer, button navigation,
+  settings parsing, malformed writes, off-screen delivery and timer cleanup.
+  The Swift encoders were then driven through that same face parser to confirm
+  both halves agree on the wire format. Neither has met real hardware.
 
 ## Requirements
 

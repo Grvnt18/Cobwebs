@@ -86,6 +86,7 @@ public enum OlleeError: Error, Equatable {
     case scriptTooLarge(bytes: Int)
     case nameNotASCII
     case installIncomplete
+    case forgeWriteTooLarge(bytes: Int)
 }
 
 /// Encodes a face name as the wire format: exactly 20 ASCII bytes, space padded,
