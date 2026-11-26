@@ -10,8 +10,9 @@ platforms. The app layer supplies a CoreBluetooth transport.
 
 ## Status
 
-Protocol layer and notification pipeline written, with unit tests. **Not yet run
-against a real watch, and the Swift is not yet compiled** — see Caveats.
+Protocol layer and notification pipeline written. **49 tests passing on Swift
+5.10.1 / Linux.** The CoreBluetooth layer is not yet compiled and nothing has
+touched a real watch — see Caveats.
 
 Two independent channels:
 
@@ -111,6 +112,10 @@ across several GATT operations is fine — the watch reassembles the stream.
 swift test
 ```
 
+49 tests, green on Swift 5.10.1. CI runs them on Linux and macOS, type-checks
+the iOS-only targets with xcodebuild, and checks the watchface still parses and
+fits the watch's script limit.
+
 `MockWatch` in the test suite simulates the watch: it parses requests, answers
 on `target + 0x20`, splits replies into 20-byte notifications to exercise
 reassembly, and can be told to stay silent on chosen targets to exercise
@@ -122,9 +127,16 @@ timeouts.
   decompiling a third-party Android companion app, and the framing and CRC were
   then cross-checked byte-for-byte against an independent implementation. The
   install sequence itself is unverified against a watch.
-- **The Swift has not been compiled.** It was written without a toolchain to
-  hand; the protocol logic was validated by porting it and running the same
-  vectors. Expect to fix compile errors on first build.
+- **`OlleeBluetooth` has never been compiled.** It sits behind
+  `#if canImport(CoreBluetooth)`, so a Linux build skips it entirely — the
+  passing test count says nothing about it. The macOS CI job is what will first
+  type-check it.
+- **Running the tests found three bugs that reasoning had missed**, all in
+  `WatchSession` and `FaceVersion`: a version bump wrapping 255 to 0 through
+  `&+`, a reply dropped when it arrived before the write call returned, and
+  notifications processed on unordered Tasks so one frame's pieces could reach
+  the reassembler backwards. The last would have shown up on real hardware as
+  intermittent timeouts. All three now have regression tests.
 - The reference implementation reserves slot C for its own companion face. This
   package does not reserve anything, so decide in the UI which slots a user may
   overwrite.

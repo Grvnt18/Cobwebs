@@ -1,0 +1,46 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  linux:
+    # The protocol layer is platform-agnostic, so it tests on Linux.
+    # OlleeBluetooth is behind canImport(CoreBluetooth) and builds to nothing
+    # here; the macOS job is what type-checks it.
+    runs-on: ubuntu-latest
+    container: swift:5.10
+    steps:
+      - uses: actions/checkout@v4
+      - run: swift build
+      - run: swift test
+
+  apple:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: swift build
+      - run: swift test
+      - name: Type-check the CoreBluetooth and AppIntents targets for iOS
+        run: |
+          xcodebuild -scheme Cobwebs \
+            -destination 'generic/platform=iOS' \
+            -skipPackagePluginValidation build
+
+  face:
+    # The watchface is plain JavaScript; keep it parsing and under the
+    # watch's 8158-byte script limit.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - run: node --check Faces/Notifications.js
+      - name: Check the script fits the watch
+        run: |
+          size=$(sed 's|//.*||' Faces/Notifications.js | tr -d ' \t\n' | wc -c)
+          echo "approximate minified size: $size bytes (limit 8158)"
+          test "$size" -le 8158

@@ -58,7 +58,8 @@ public struct FaceVersion: Equatable, CustomStringConvertible {
     /// Mirrors the reference implementation, which saturates major at 255.
     public func bumped() -> FaceVersion {
         if minor == 255 {
-            return FaceVersion(major: min(255, major &+ 1), minor: 0)
+            // Saturate rather than wrapping: &+ turns 255 into 0.
+            return FaceVersion(major: major == 255 ? 255 : major + 1, minor: 0)
         }
         return FaceVersion(major: major, minor: minor + 1)
     }

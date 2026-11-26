@@ -165,3 +165,59 @@ final class InstallSequenceTests: XCTestCase {
         XCTAssertEqual(slots[0].version, FaceVersion(major: 2, minor: 7))
     }
 }
+
+/// Regression tests for two bugs found by running the suite rather than
+/// reasoning about it.
+final class SessionTimingTests: XCTestCase {
+
+    /// The reply used to be dropped when it arrived before `write` returned,
+    /// because the waiter was installed after the write.
+    func testInstantReplyIsNotMissed() async throws {
+        let watch = MockWatch()
+        watch.notifyChunkSize = 512  // whole frame, synchronously, in one piece
+        let session = WatchSession(transport: watch)
+
+        let reply = try await session.request(target: Target.probe, timeout: 2)
+        XCTAssertEqual(reply.target, 0x59)
+    }
+
+    /// Notifications used to be processed on unordered Tasks, so the pieces of
+    /// one frame could reach the reassembler backwards. One byte at a time is
+    /// the harshest version of that.
+    func testSingleByteNotificationsStayOrdered() async throws {
+        let watch = MockWatch()
+        watch.notifyChunkSize = 1
+        let installer = FaceInstaller(session: WatchSession(transport: watch))
+
+        let slots = try await installer.readAllSlots()
+        XCTAssertEqual(slots.count, 4)
+        for slot in slots {
+            XCTAssertEqual(slot.name, "OldFace")
+            XCTAssertEqual(slot.version, FaceVersion(major: 2, minor: 7))
+        }
+    }
+
+    /// Consecutive requests must not have a previous request's timeout fire
+    /// against them.
+    func testStaleTimeoutDoesNotCancelTheNextRequest() async throws {
+        let watch = MockWatch()
+        let session = WatchSession(transport: watch)
+
+        for _ in 0..<12 {
+            let reply = try await session.request(
+                target: Target.readName, payload: Data([0]), timeout: 1
+            )
+            XCTAssertEqual(reply.target, 0x5D)
+        }
+    }
+
+    func testFullInstallUnderSingleByteNotifications() async throws {
+        let watch = MockWatch()
+        watch.notifyChunkSize = 1
+        let installer = FaceInstaller(session: WatchSession(transport: watch))
+        let script = Data((0..<620).map { UInt8($0 % 251) })
+
+        _ = try await installer.install(script: script, name: "Stress", to: .a)
+        XCTAssertEqual(watch.assembledScript, script)
+    }
+}

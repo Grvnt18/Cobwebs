@@ -15,20 +15,37 @@ public protocol WatchTransport: AnyObject, Sendable {
 
 /// Request/reply over the system command channel.
 ///
-/// One request is outstanding at a time, matching the reference implementation:
-/// each `request` waits for the frame whose target is `request + 0x20`, or
-/// times out.
+/// One request is outstanding at a time, matching the reference
+/// implementation: each `request` waits for the frame whose target is
+/// `request + 0x20`, or times out.
 public actor WatchSession {
     private let transport: WatchTransport
     private var reassembler = Reassembler()
-    private var pending: (replyTarget: UInt8, continuation: CheckedContinuation<Frame, Error>)?
+    private var pending: (replyTarget: UInt8, seq: Int, continuation: CheckedContinuation<Frame, Error>)?
+    private var waitSeq = 0
+    private var consumer: Task<Void, Never>?
 
     public init(transport: WatchTransport) {
         self.transport = transport
-        transport.setNotifyHandler { [weak self] data in
-            guard let self else { return }
-            Task { await self.receive(data) }
+
+        // Notifications must reach the reassembler in the order they arrived.
+        // Spawning a Task per notification does not guarantee that: two pieces
+        // of one frame can be processed backwards, which corrupts the frame and
+        // looks exactly like a timeout. An AsyncStream keeps them in order.
+        var sink: AsyncStream<Data>.Continuation!
+        let stream = AsyncStream<Data>(bufferingPolicy: .unbounded) { sink = $0 }
+        let continuation = sink!
+        transport.setNotifyHandler { data in continuation.yield(data) }
+
+        consumer = Task { [weak self] in
+            for await data in stream {
+                await self?.receive(data)
+            }
         }
+    }
+
+    deinit {
+        consumer?.cancel()
     }
 
     private func receive(_ data: Data) {
@@ -39,13 +56,17 @@ public actor WatchSession {
         }
     }
 
-    private func failPending(_ error: Error) {
-        guard let waiting = pending else { return }
+    private func failPending(_ error: Error, seq: Int) {
+        guard let waiting = pending, waiting.seq == seq else { return }
         pending = nil
         waiting.continuation.resume(throwing: error)
     }
 
     /// Send a request and wait for its matching reply.
+    ///
+    /// The waiter is installed *before* the write goes out. A peripheral that
+    /// answers faster than the write call returns would otherwise have its
+    /// reply dropped and the request would time out.
     public func request(
         target: UInt8,
         payload: Data = Data(),
@@ -53,18 +74,27 @@ public actor WatchSession {
     ) async throws -> Frame {
         let frame = Frame(target: target, payload: payload)
 
-        let timeoutTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
-            guard !Task.isCancelled else { return }
-            await self?.failPending(OlleeError.noReply(target: target))
-        }
-        defer { timeoutTask.cancel() }
-
-        try await transport.write(frame.encoded())
-
         return try await withCheckedThrowingContinuation { continuation in
-            pending = (replyTarget: frame.replyTarget, continuation: continuation)
+            waitSeq += 1
+            let seq = waitSeq
+            pending = (replyTarget: frame.replyTarget, seq: seq, continuation: continuation)
+
+            Task { [weak self] in
+                guard let self else { return }
+                do {
+                    try await self.send(frame.encoded())
+                } catch {
+                    await self.failPending(error, seq: seq)
+                    return
+                }
+                try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                await self.failPending(OlleeError.noReply(target: target), seq: seq)
+            }
         }
+    }
+
+    private func send(_ data: Data) async throws {
+        try await transport.write(data)
     }
 
     /// Clear any buffered partial frame. Worth doing before starting a sequence.
