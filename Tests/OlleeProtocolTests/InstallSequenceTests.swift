@@ -1,0 +1,167 @@
+import XCTest
+@testable import OlleeProtocol
+
+/// A stand-in watch: parses requests, answers each on target + 0x20, and
+/// records the conversation so the sequence can be asserted.
+final class MockWatch: WatchTransport, @unchecked Sendable {
+    private var notify: (@Sendable (Data) -> Void)?
+    private var reassembler = Reassembler()
+    private let lock = NSLock()
+
+    var received: [Frame] = []
+    var storedVersion = FaceVersion(major: 2, minor: 7)
+    var storedName = "OldFace"
+    var assembledScript = Data()
+    /// Targets to leave unanswered, to exercise timeout handling.
+    var silentTargets: Set<UInt8> = []
+    /// Split replies into pieces this size, to exercise reassembly.
+    var notifyChunkSize = 20
+
+    func setNotifyHandler(_ handler: @escaping @Sendable (Data) -> Void) {
+        notify = handler
+    }
+
+    func write(_ data: Data) async throws {
+        lock.lock()
+        let frames = reassembler.ingest(data)
+        lock.unlock()
+        for frame in frames {
+            lock.lock()
+            received.append(frame)
+            lock.unlock()
+            guard !silentTargets.contains(frame.target) else { continue }
+            if let reply = reply(to: frame) {
+                send(reply.encoded())
+            }
+        }
+    }
+
+    private func reply(to frame: Frame) -> Frame? {
+        let bytes = [UInt8](frame.payload)
+        switch frame.target {
+        case Target.probe:
+            return Frame(target: frame.replyTarget)
+        case Target.readName:
+            return Frame(target: frame.replyTarget, payload: encodeFaceName(storedName) ?? Data())
+        case Target.readVersion:
+            return Frame(target: frame.replyTarget,
+                         payload: Data([storedVersion.major, storedVersion.minor]))
+        case Target.setName:
+            if bytes.count >= 21 {
+                storedName = decodeSlotName(Data(bytes[1...]))
+            }
+            return Frame(target: frame.replyTarget)
+        case Target.setVersion:
+            if bytes.count >= 3 {
+                storedVersion = FaceVersion(major: bytes[1], minor: bytes[2])
+            }
+            return Frame(target: frame.replyTarget)
+        case Target.chunk:
+            if bytes.count > 5 {
+                lock.lock()
+                assembledScript.append(Data(bytes[5...]))
+                lock.unlock()
+            }
+            return Frame(target: frame.replyTarget)
+        default:
+            return nil
+        }
+    }
+
+    private func send(_ data: Data) {
+        guard let notify else { return }
+        for start in stride(from: 0, to: data.count, by: notifyChunkSize) {
+            let end = min(start + notifyChunkSize, data.count)
+            notify(data.subdata(in: start..<end))
+        }
+    }
+}
+
+final class InstallSequenceTests: XCTestCase {
+
+    func testInstallSendsCorrectSequence() async throws {
+        let watch = MockWatch()
+        let installer = FaceInstaller(session: WatchSession(transport: watch))
+        let script = Data((0..<450).map { UInt8($0 % 251) })
+
+        var steps: [FaceInstaller.Progress] = []
+        let version = try await installer.install(
+            script: script, name: "Dice", to: .b
+        ) { steps.append($0) }
+
+        // Version read as 2.7, so the install lands on 2.8.
+        XCTAssertEqual(version, FaceVersion(major: 2, minor: 8))
+
+        let targets = watch.received.map(\.target)
+        XCTAssertEqual(targets.prefix(4), [
+            Target.probe, Target.readVersion, Target.setName, Target.setVersion
+        ])
+        // 450 bytes at 200 per chunk is 3 chunks.
+        XCTAssertEqual(targets.filter { $0 == Target.chunk }.count, 3)
+
+        // The watch reassembled exactly what was sent.
+        XCTAssertEqual(watch.assembledScript, script)
+        XCTAssertEqual(watch.storedName, "Dice")
+        XCTAssertEqual(watch.storedVersion, FaceVersion(major: 2, minor: 8))
+        XCTAssertEqual(steps.last, .done(FaceVersion(major: 2, minor: 8)))
+    }
+
+    func testInstallAddressesTheRequestedSlot() async throws {
+        let watch = MockWatch()
+        let installer = FaceInstaller(session: WatchSession(transport: watch))
+
+        _ = try await installer.install(script: Data([0x41, 0x42]), name: "X", to: .d)
+
+        let setName = watch.received.first { $0.target == Target.setName }
+        XCTAssertEqual([UInt8](setName!.payload)[0], Slot.d.rawValue)
+    }
+
+    func testRejectsOversizedScript() async {
+        let watch = MockWatch()
+        let installer = FaceInstaller(session: WatchSession(transport: watch))
+        let tooBig = Data(repeating: 0x20, count: FaceLimits.maxScriptBytes + 1)
+
+        do {
+            _ = try await installer.install(script: tooBig, name: "Big", to: .a)
+            XCTFail("expected a rejection")
+        } catch {
+            XCTAssertEqual(error as? OlleeError, .scriptTooLarge(bytes: 8159))
+        }
+        XCTAssertTrue(watch.received.isEmpty, "nothing should reach the watch")
+    }
+
+    func testRejectsEmptyScript() async {
+        let watch = MockWatch()
+        let installer = FaceInstaller(session: WatchSession(transport: watch))
+        do {
+            _ = try await installer.install(script: Data(), name: "Empty", to: .a)
+            XCTFail("expected a rejection")
+        } catch {
+            XCTAssertEqual(error as? OlleeError, .scriptEmpty)
+        }
+    }
+
+    func testSilentWatchTimesOut() async {
+        let watch = MockWatch()
+        watch.silentTargets = [Target.probe]
+        let installer = FaceInstaller(session: WatchSession(transport: watch))
+
+        do {
+            _ = try await installer.install(script: Data([0x01]), name: "X", to: .a)
+            XCTFail("expected a timeout")
+        } catch {
+            XCTAssertEqual(error as? OlleeError, .noReply(target: Target.probe))
+        }
+    }
+
+    func testReadAllSlots() async throws {
+        let watch = MockWatch()
+        let installer = FaceInstaller(session: WatchSession(transport: watch))
+
+        let slots = try await installer.readAllSlots()
+        XCTAssertEqual(slots.count, 4)
+        XCTAssertEqual(slots.map(\.slot), [.a, .b, .c, .d])
+        XCTAssertEqual(slots[0].name, "OldFace")
+        XCTAssertEqual(slots[0].version, FaceVersion(major: 2, minor: 7))
+    }
+}

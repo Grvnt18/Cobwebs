@@ -1,1 +1,102 @@
 # Cobwebs
+
+An iOS companion for the [Ollee Watch](https://www.olleewatch.com) that installs
+Forge watchfaces over Bluetooth LE, without going through the Ollee app.
+
+`OlleeProtocol` is a platform-agnostic Swift package: the wire format, the
+request/reply session, and the slot read and install sequences. It has no
+CoreBluetooth dependency, so it builds and tests on Linux as well as Apple
+platforms. The app layer supplies a CoreBluetooth transport.
+
+## Status
+
+Protocol layer written, with unit tests. **Not yet run against a real watch, and
+not yet compiled** — see Caveats.
+
+## The protocol
+
+The watch exposes two BLE services:
+
+| Service | Purpose |
+| --- | --- |
+| `6E400001-…` (Nordic UART) | System command channel. The only install path |
+| `C6FB0001-…` (Forge) | Data channel to a face that is already running. Not an install path |
+
+Frames on the command channel:
+
+```
+[0..1] length (big endian) = payload.count + 6
+[2]    0xAA
+[3]    0x55
+[4..5] CRC-16/CCITT-FALSE over bytes[6...]
+[6]    0x02        command
+[7]    target
+[8...] payload
+```
+
+The watch answers each request on `target + 0x20`. Notifications arrive in
+MTU-sized pieces that do not respect frame boundaries, so the receive path
+buffers until a complete length-prefixed frame is available.
+
+| Target | Payload | Reply | Purpose |
+| --- | --- | --- | --- |
+| `0x39` | *(empty)* | `0x59` | Probe. No answer means something else holds the link |
+| `0x3D` | `[slot]` | `0x5D` | Read slot's face name |
+| `0x3E` | `[slot, name × 20]` | `0x5E` | Set face name, ASCII, space padded to exactly 20 |
+| `0x3F` | `[slot]` | `0x5F` `[major, minor]` | Read installed version |
+| `0x40` | `[slot, major, minor]` | `0x60` | Set version |
+| `0x41` | `[0, idxHi, idxLo, totalHi, totalLo, data…]` | `0x61` | Script chunk, 200 data bytes max |
+
+Slots are `0…3` = Forge A/B/C/D. Scripts cap at 8158 bytes, which is 41 chunks.
+
+Install order: probe, read version, bump the minor, set name, set version, then
+stream chunks.
+
+## Usage
+
+```swift
+let session = WatchSession(transport: myCoreBluetoothTransport)
+let installer = FaceInstaller(session: session)
+
+for slot in try await installer.readAllSlots() {
+    print(slot.slot.label, slot.name, slot.version?.description ?? "-")
+}
+
+try await installer.install(script: minifiedJS, name: "Dice", to: .b) { step in
+    print(step)
+}
+```
+
+To talk to the watch, conform to `WatchTransport`: write to the NUS RX
+characteristic, and forward TX notifications to the handler. Splitting writes
+across several GATT operations is fine — the watch reassembles the stream.
+
+## Testing
+
+```
+swift test
+```
+
+`MockWatch` in the test suite simulates the watch: it parses requests, answers
+on `target + 0x20`, splits replies into 20-byte notifications to exercise
+reassembly, and can be told to stay silent on chosen targets to exercise
+timeouts.
+
+## Caveats
+
+- **Nothing here has touched real hardware.** The protocol was recovered by
+  decompiling a third-party Android companion app, and the framing and CRC were
+  then cross-checked byte-for-byte against an independent implementation. The
+  install sequence itself is unverified against a watch.
+- **The Swift has not been compiled.** It was written without a toolchain to
+  hand; the protocol logic was validated by porting it and running the same
+  vectors. Expect to fix compile errors on first build.
+- The reference implementation reserves slot C for its own companion face. This
+  package does not reserve anything, so decide in the UI which slots a user may
+  overwrite.
+- Installing while the Ollee app is connected will fail at the probe: the watch
+  holds one link at a time.
+
+## Requirements
+
+Swift 5.5, iOS 15, macOS 12. The protocol layer needs only Foundation.
