@@ -43,6 +43,8 @@ jobs:
             echo "checking $f"
             node --check "$f"
           done
+      - name: Run the faces against a simulated watch
+        run: node Tools/facetests/run.js
       - name: Check the script fits the watch
         run: |
           size=$(sed 's|//.*||' Faces/Notifications.js | tr -d ' \t\n' | wc -c)

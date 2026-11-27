@@ -1,5 +1,20 @@
 # Tools
 
+## facetests/
+
+Runs every face against a simulated watch — the two beep lengths, the LED, the
+digits, the 4 timer slots and a clock the tests drive. Needs only Node:
+
+```
+node Tools/facetests/run.js
+```
+
+62 checks over Notifications, Metronome and Coin Flip, plus a pass that builds
+labels exactly as the Swift encoders do and feeds them through the real face
+parser, to confirm both halves agree on the wire format.
+
+`watch.js` is the simulator; `run.js` is the suite. CI runs it on every push.
+
 ## ollee_probe.py
 
 Validates the protocol against real hardware with no Swift, Xcode or Apple
