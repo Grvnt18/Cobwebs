@@ -110,9 +110,9 @@ public enum DeviceSettings {
             help: "Connect without enabling the radio on the watch by hand. Slightly reduces battery life.",
             section: .power, kind: .toggle(default: false),
             notes: [
-                "This is the one that decides whether Cobwebs can reach the watch unattended.",
-                "With it off, every connection needs Bluetooth switched on at the watch first.",
-                "Background notifications are not workable without it.",
+                "Governs BLE advertising only: per the vendor it does not change behaviour while connected, so it does not disable the 3-minute inactivity watchdog.",
+                "It is still the critical setting, because advertising is what lets a pending reconnect find the watch after a drop.",
+                "With it off, every connection needs Bluetooth switched on at the watch by hand, and background notifications are not workable.",
             ]
         ),
         DeviceSetting(
