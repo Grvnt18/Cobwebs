@@ -23,11 +23,18 @@ jobs:
       - uses: actions/checkout@v4
       - run: swift build
       - run: swift test
-      - name: Type-check the CoreBluetooth and AppIntents targets for iOS
+      - name: Generate the Xcode project
         run: |
-          xcodebuild -scheme Cobwebs \
+          brew install xcodegen
+          xcodegen generate
+      - name: Build the app for iOS
+        # First time OlleeBluetooth and CobwebsIntents are compiled at all:
+        # both are behind canImport guards, so the Linux job skips them.
+        run: |
+          xcodebuild -project Cobwebs.xcodeproj -scheme Cobwebs \
             -destination 'generic/platform=iOS' \
-            -skipPackagePluginValidation build
+            -skipPackagePluginValidation \
+            CODE_SIGNING_ALLOWED=NO build
 
   face:
     # The watchface is plain JavaScript; keep it parsing and under the

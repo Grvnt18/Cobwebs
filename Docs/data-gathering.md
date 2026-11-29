@@ -173,3 +173,24 @@ Terser, which is what the emulator uses.
 | 2.2 | The 29 device settings |
 | 2.3 | Databank, activity history, alarms — the stock app's own features |
 | 3 | The Forge store and upload, without reverse engineering anything |
+
+---
+
+# The app's three looks
+
+All monochrome — no hue anywhere, so contrast and weight do the work. Switch
+between them in Settings and judge them on the device.
+
+| | Feel | Field | Type | Edges |
+| --- | --- | --- | --- | --- |
+| **LCD** | Like the watch | Pale grey-green | Rounded, heavy | Boxy, 3 pt, visible borders |
+| **Paper** | Like a printed page | White | System, light weights | Square, hairline rules only |
+| **Terminal** | Like a console | Near-black | Monospaced throughout | Thin, `[ BRACKETED ]` headings |
+
+Each has a light and dark variant and follows the system setting. The tokens
+live in `App/Sources/Theme.swift`: background, surface, ink, inkDim, line,
+emphasis, corner radius, border width and three fonts. Adding a fourth is a
+single case in `Theme.Kind` plus one entry in `Theme.of`.
+
+`emphasis` is deliberately pure black or pure white rather than a colour, so
+the one thing that matters on a screen stands out without breaking the scheme.

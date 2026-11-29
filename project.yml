@@ -1,0 +1,59 @@
+# XcodeGen spec. The .xcodeproj is generated rather than committed, so it
+# never conflicts and CI builds exactly what you do.
+#
+#   brew install xcodegen
+#   xcodegen generate
+#   open Cobwebs.xcodeproj
+name: Cobwebs
+options:
+  bundleIdPrefix: com.grvnt18
+  deploymentTarget:
+    iOS: "16.0"          # App Intents, which the Shortcuts notification path needs
+  createIntermediateGroups: true
+  groupSortPosition: top
+
+packages:
+  OlleeProtocol:
+    path: .
+
+targets:
+  Cobwebs:
+    type: application
+    platform: iOS
+    sources:
+      - path: App/Sources
+      - path: App/Resources
+        type: folder
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: Cobwebs
+        CFBundleShortVersionString: "0.1"
+        CFBundleVersion: "1"
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        # Without this string the app crashes the first time it scans.
+        NSBluetoothAlwaysUsageDescription:
+          Cobwebs uses Bluetooth to talk to your Ollee Watch — installing
+          watchfaces and sending notifications to it.
+        UIBackgroundModes:
+          - bluetooth-central
+        # We use no non-exempt encryption, so uploads skip the compliance prompt.
+        ITSAppUsesNonExemptEncryption: false
+    dependencies:
+      - package: OlleeProtocol
+        product: OlleeProtocol
+      - package: OlleeProtocol
+        product: OlleeBluetooth
+      - package: OlleeProtocol
+        product: CobwebsIntents
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.grvnt18.cobwebs
+        MARKETING_VERSION: "0.1"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.9"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        ENABLE_USER_SCRIPT_SANDBOXING: YES
+        GENERATE_INFOPLIST_FILE: NO

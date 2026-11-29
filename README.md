@@ -8,9 +8,22 @@ request/reply session, and the slot read and install sequences. It has no
 CoreBluetooth dependency, so it builds and tests on Linux as well as Apple
 platforms. The app layer supplies a CoreBluetooth transport.
 
+## The app
+
+```
+brew install xcodegen
+xcodegen generate
+open Cobwebs.xcodeproj
+```
+
+`project.yml` is the source of truth; the `.xcodeproj` is generated, not
+committed, so it never conflicts and CI builds what you build. Four screens —
+Watch, Faces, Alerts, Settings — in three switchable monochrome themes.
+Deployment target is iOS 16, which App Intents requires.
+
 ## Status
 
-Protocol layer and notification pipeline written. **86 tests passing on Swift
+Protocol layer and notification pipeline written. **109 tests passing on Swift
 5.10.1 / Linux.** The CoreBluetooth layer is not yet compiled and nothing has
 touched a real watch — see Caveats.
 
@@ -145,7 +158,7 @@ across several GATT operations is fine — the watch reassembles the stream.
 swift test
 ```
 
-86 tests, green on Swift 5.10.1. CI runs them on Linux and macOS, type-checks
+109 tests, green on Swift 5.10.1. CI runs them on Linux and macOS, type-checks
 the iOS-only targets with xcodebuild, and checks the watchface still parses and
 fits the watch's script limit.
 
