@@ -10,7 +10,7 @@ platforms. The app layer supplies a CoreBluetooth transport.
 
 ## Status
 
-Protocol layer and notification pipeline written. **67 tests passing on Swift
+Protocol layer and notification pipeline written. **86 tests passing on Swift
 5.10.1 / Linux.** The CoreBluetooth layer is not yet compiled and nothing has
 touched a real watch — see Caveats.
 
@@ -84,6 +84,13 @@ slots, repeat cycles, LED flash count and length, scroll speed, how many cycles
 before the display returns to idle, and whether the beeps finish before the LED
 and label appear. See `Faces/README.md` for the wire protocol.
 
+The link drops often — when the watch sleeps, when the Ollee app takes it, and
+whenever the watch's radio is off. `ResilientForgeChannel` and `DeliveryQueue`
+mean a notification arriving during any of that is queued and delivered later
+rather than lost: persisted across app termination, expiring, bounded, and
+capped per flush so a long disconnection does not produce twenty buzzes. See
+`Docs/connection-reliability.md`.
+
 The trigger fires on iMessage and SMS only — iOS ships no general notification
 trigger, so WhatsApp, Slack and email can't drive it.
 
@@ -138,7 +145,7 @@ across several GATT operations is fine — the watch reassembles the stream.
 swift test
 ```
 
-67 tests, green on Swift 5.10.1. CI runs them on Linux and macOS, type-checks
+86 tests, green on Swift 5.10.1. CI runs them on Linux and macOS, type-checks
 the iOS-only targets with xcodebuild, and checks the watchface still parses and
 fits the watch's script limit.
 
