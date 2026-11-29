@@ -399,6 +399,151 @@ async def cmd_notify(args):
               "happened, check it is on screen, or that init() calls "
               "Ollee.subscribe(E_BLE_RX) for background delivery.")
 
+async def _wait_for_drop(client, link, report_every=15.0, limit=600.0):
+    """Sit silent and time how long the watch takes to hang up."""
+    start = asyncio.get_event_loop().time()
+    announced = 0.0
+    while client.is_connected:
+        await asyncio.sleep(0.25)
+        elapsed = asyncio.get_event_loop().time() - start
+        if elapsed - announced >= report_every:
+            announced = elapsed
+            print(f"    still connected after {elapsed:6.1f}s")
+        if elapsed > limit:
+            print(f"    gave up waiting at {limit:.0f}s: no watchdog seen")
+            return None
+    return asyncio.get_event_loop().time() - start
+
+
+async def cmd_watchdog(args):
+    """Measure the watch's inactivity watchdog and how it recovers."""
+    BleakClient, BleakScanner = _bleak()
+    loop = asyncio.get_event_loop()
+
+    if args.mode == "idle":
+        print("Measuring the idle watchdog. Connect, say nothing, time the drop.")
+        print("The vendor says 3 minutes; this checks it.\n")
+        async with BleakClient(args.address, timeout=30.0) as client:
+            link = Link(client, verbose=False)
+            await link.start()
+            print("  one probe to mark the start of the silence")
+            await link.request(T_PROBE, b"", 5.0)
+            print("  now silent ...\n")
+            dropped = await _wait_for_drop(client, link, limit=args.limit)
+        if dropped is not None:
+            print(f"\n=> the watch dropped the link after {dropped:.1f}s "
+                  f"({dropped / 60:.2f} min) of silence")
+            print(f"   a keep-alive interval of {dropped * 0.66:.0f}s would sit "
+                  "comfortably inside that")
+
+    elif args.mode == "reset":
+        print("Checking that a write resets the timer.")
+        print(f"Probing once at {args.at:.0f}s into the silence, then staying quiet.\n")
+        async with BleakClient(args.address, timeout=30.0) as client:
+            link = Link(client, verbose=False)
+            await link.start()
+            await link.request(T_PROBE, b"", 5.0)
+            start = loop.time()
+            print(f"  silent until {args.at:.0f}s ...")
+            while loop.time() - start < args.at and client.is_connected:
+                await asyncio.sleep(0.25)
+            if not client.is_connected:
+                print("  dropped before the probe: lower --at and try again")
+                return
+            print(f"  probing at {loop.time() - start:.1f}s")
+            await link.request(T_PROBE, b"", 5.0)
+            mark = loop.time()
+            print("  silent again ...\n")
+            dropped = await _wait_for_drop(client, link, limit=args.limit)
+        if dropped is not None:
+            since_probe = loop.time() - mark
+            print(f"\n=> dropped {since_probe:.1f}s after the probe, "
+                  f"{since_probe + args.at:.1f}s after connecting")
+            print("   if that matches the idle figure, the write did reset the timer")
+
+    elif args.mode == "hold":
+        print(f"Holding the link with a keep-alive every {args.interval:.0f}s "
+              f"for {args.minutes:.0f} min.\n")
+        drops = 0
+        async with BleakClient(args.address, timeout=30.0) as client:
+            link = Link(client, verbose=False)
+            await link.start()
+            start = loop.time()
+            sent = 0
+            while loop.time() - start < args.minutes * 60:
+                if not client.is_connected:
+                    drops += 1
+                    print(f"  DROPPED at {loop.time() - start:6.1f}s "
+                          f"after {sent} keep-alives")
+                    break
+                reply = await link.request(T_PROBE, b"", 5.0)
+                sent += 1
+                print(f"  {loop.time() - start:6.1f}s  keep-alive {sent} "
+                      f"{'ok' if reply is not None else 'NO REPLY'}")
+                await asyncio.sleep(args.interval)
+        print(f"\n=> {sent} keep-alives over {args.minutes:.0f} min, {drops} drop(s)")
+        if drops == 0:
+            print(f"   a {args.interval:.0f}s interval holds the link")
+
+    elif args.mode == "reconnect":
+        print(f"Measuring reconnect time over {args.count} attempts.\n")
+        times = []
+        for attempt in range(1, args.count + 1):
+            begin = loop.time()
+            try:
+                async with BleakClient(args.address, timeout=args.limit) as client:
+                    took = loop.time() - begin
+                    link = Link(client, verbose=False)
+                    await link.start()
+                    ready = loop.time() - begin
+                    reply = await link.request(T_PROBE, b"", 5.0)
+                    usable = loop.time() - begin
+                    times.append(usable)
+                    print(f"  {attempt}: connected {took:5.2f}s, "
+                          f"notify {ready:5.2f}s, first reply {usable:5.2f}s "
+                          f"{'' if reply is not None else '(no reply)'}")
+            except Exception as exc:
+                print(f"  {attempt}: failed: {type(exc).__name__}: {exc}")
+            await asyncio.sleep(args.gap)
+        if times:
+            print(f"\n=> connect-to-usable: best {min(times):.2f}s, "
+                  f"worst {max(times):.2f}s, mean {sum(times) / len(times):.2f}s")
+            print("   on iOS every background notification costs one of these")
+
+    elif args.mode == "advertising":
+        print("Timing how soon the watch advertises again after a drop.\n")
+        async with BleakClient(args.address, timeout=30.0) as client:
+            link = Link(client, verbose=False)
+            await link.start()
+            await link.request(T_PROBE, b"", 5.0)
+            print("  connected; now silent until it hangs up ...")
+            dropped = await _wait_for_drop(client, link, limit=args.limit)
+        if dropped is None:
+            return
+        print(f"  dropped after {dropped:.1f}s; scanning for it to reappear ...")
+        seen = loop.time()
+        found = asyncio.Event()
+        when = {}
+
+        def on_seen(device, adv):
+            if device.address.lower() == args.address.lower() and not found.is_set():
+                when["at"] = loop.time() - seen
+                found.set()
+
+        scanner = BleakScanner(detection_callback=on_seen)
+        await scanner.start()
+        try:
+            await asyncio.wait_for(found.wait(), timeout=args.limit)
+            print(f"\n=> advertising again {when['at']:.1f}s after the drop")
+            print("   that is the floor on background notification latency")
+        except asyncio.TimeoutError:
+            print(f"\n=> no advertisement within {args.limit:.0f}s")
+            print("   check whether 'Bluetooth always on' is enabled: without it "
+                  "the radio stops and nothing can reconnect")
+        finally:
+            await scanner.stop()
+
+
 async def cmd_raw(args):
     """Send any target with any payload and show the reply.
 
@@ -489,6 +634,17 @@ def main():
     )
     parser.add_argument("--quiet", action="store_true", help="hide the frame-by-frame hex")
     sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("watchdog", help="measure the inactivity watchdog and recovery")
+    p.add_argument("address")
+    p.add_argument("mode", choices=["idle", "reset", "hold", "reconnect", "advertising"])
+    p.add_argument("--limit", type=float, default=600.0, help="seconds to wait before giving up")
+    p.add_argument("--at", type=float, default=90.0, help="reset mode: when to probe")
+    p.add_argument("--interval", type=float, default=120.0, help="hold mode: keep-alive spacing")
+    p.add_argument("--minutes", type=float, default=10.0, help="hold mode: how long to hold")
+    p.add_argument("--count", type=int, default=5, help="reconnect mode: attempts")
+    p.add_argument("--gap", type=float, default=5.0, help="reconnect mode: pause between")
+    p.set_defaults(run=cmd_watchdog)
 
     p = sub.add_parser("raw", help="send an arbitrary target and payload (writes)")
     p.add_argument("address")
