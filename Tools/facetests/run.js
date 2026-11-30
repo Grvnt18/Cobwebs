@@ -235,8 +235,129 @@ function testSwiftAgreement() {
   }
 }
 
+// ---------------------------------------------------------------- Sonnerie
+
+function testSonnerie() {
+  section('Sonnerie.js');
+  const w = makeWatch();
+  const f = w.load(face('Sonnerie.js'),
+    'init,enter,exit,ble_rx,a_short,a_long,l_short,l_long,clock_minute,clock_hour');
+  const s = w.state;
+
+  // The harness clock drives Date, so set the time by moving `now`.
+  const setTime = (h, m) => { s.now = Date.UTC(2026, 0, 1, h, m); };
+  const strikes = () => s.log.filter(x => x === 'beep' || x === 'short');
+  const longs = () => s.log.filter(x => x === 'beep').length;
+  const shorts = () => s.log.filter(x => x === 'short').length;
+
+  f.init();
+  f.enter();
+  ok('subscribes in the background', s.log.some(x => x.startsWith('subscribe:')));
+
+  // Petite sonnerie is the default: hours on the hour.
+  setTime(3, 0);
+  w.clearLog(); f.ble_rx('CHq0'); f.clock_minute(); w.advance(20000);
+  ok('petite: 3 o\'clock strikes 3 hour gongs', longs() === 3 && shorts() === 0);
+
+  setTime(3, 45);
+  w.clearLog(); f.clock_minute(); w.advance(20000);
+  ok('petite: quarter to strikes 3 quarter pairs, no hours',
+     longs() === 3 && shorts() === 3);
+
+  setTime(3, 20);
+  w.clearLog(); f.clock_minute(); w.advance(20000);
+  ok('petite: nothing on a non-quarter', strikes().length === 0);
+
+  // Grande sonnerie repeats the hour at every quarter.
+  f.ble_rx('CHm5');
+  setTime(3, 45);
+  w.clearLog(); f.clock_minute(); w.advance(30000);
+  ok('grande: quarter to three strikes hours then quarters',
+     longs() === 6 && shorts() === 3);
+
+  setTime(3, 0);
+  w.clearLog(); f.clock_minute(); w.advance(20000);
+  ok('grande: on the hour is hours only', longs() === 3 && shorts() === 0);
+
+  // The repeater push: hours, quarters, then minutes past the quarter.
+  f.ble_rx('CHm4');
+  setTime(10, 52);
+  w.clearLog(); f.a_short(); w.advance(40000);
+  // 10 hours, 3 quarters (3 long + 3 short), 7 minutes
+  ok('repeater at 10:52 strikes 10 + 3 quarters + 7 minutes',
+     longs() === 13 && shorts() === 10);
+
+  setTime(12, 0);
+  w.clearLog(); f.a_short(); w.advance(30000);
+  ok('repeater at 12:00 strikes 12 and nothing else', longs() === 12 && shorts() === 0);
+
+  // 12-hour counting.
+  setTime(15, 0);
+  w.clearLog(); f.ble_rx('CHm2'); f.clock_hour(); w.advance(20000);
+  ok('15:00 strikes 3 when counting 1-12', longs() === 3);
+  f.ble_rx('CHh0');
+  w.clearLog(); f.clock_hour(); w.advance(30000);
+  ok('15:00 strikes 15 when counting 0-23', longs() === 15);
+  f.ble_rx('CHh1');
+
+  // Quiet hours, including the wrap past midnight.
+  f.ble_rx('CHn2208'); f.ble_rx('CHq1');
+  setTime(23, 0);
+  w.clearLog(); f.clock_hour(); w.advance(20000);
+  ok('silent at 23:00 inside quiet hours', strikes().length === 0);
+  setTime(3, 0);
+  w.clearLog(); f.clock_hour(); w.advance(20000);
+  ok('silent at 03:00, so quiet hours wrap midnight', strikes().length === 0);
+  setTime(9, 0);
+  w.clearLog(); f.clock_hour(); w.advance(20000);
+  ok('sounds at 09:00 outside quiet hours', longs() === 9);
+
+  // The repeater push ignores quiet hours: you asked for it.
+  setTime(23, 30);
+  w.clearLog(); f.a_short(); w.advance(30000);
+  ok('the repeater push still answers during quiet hours', strikes().length > 0);
+
+  // Silencing.
+  setTime(12, 0);
+  w.clearLog(); f.a_short(); w.advance(400); f.l_short(); w.advance(30000);
+  ok('L silences a strike in progress', longs() < 12);
+  ok('silencing leaves no timer', s.timers.size === 0);
+
+  // Mode cycling and off.
+  f.ble_rx('CHm0');
+  setTime(12, 0);
+  w.clearLog(); f.clock_hour(); f.clock_minute(); w.advance(20000);
+  ok('mode off strikes nothing', strikes().length === 0);
+
+  w.clearLog();
+  for (let i = 0; i < 6; i++) f.a_long();
+  ok('A hold cycles the modes and returns', s.day === ' 0');
+
+  // Robustness.
+  w.clearLog();
+  let threw = false;
+  for (const bad of ['', 'C', 'CH', 'CHm', 'CHn', 'CHn12', 'CHg', 'CHzz', 'CH\u0000']) {
+    try { f.ble_rx(bad); } catch (e) { threw = true; }
+  }
+  w.advance(5000);
+  ok('malformed settings never throw', !threw);
+
+  f.ble_rx('CHm5');
+  s.active = false;
+  setTime(14, 15);   // outside the quiet window set above
+  w.clearLog(); f.clock_minute(); w.advance(30000);
+  ok('strikes while off screen', strikes().length > 0);
+  ok('does not draw while off screen', !s.log.some(x => x.startsWith('main:')));
+  s.active = true;
+
+  f.exit();
+  ok('exit stops every timer', s.timers.size === 0);
+  ok('exit leaves the LED off', !s.led);
+}
+
 testNotifications();
 testMetronome();
 testCoinFlip();
 testSwiftAgreement();
+testSonnerie();
 process.exit(summary() ? 0 : 1);

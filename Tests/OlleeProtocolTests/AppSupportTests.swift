@@ -18,7 +18,7 @@ final class FaceLibraryTests: XCTestCase {
     func testEveryBundledFaceResolvesAndFits() throws {
         let library = FaceLibrary(resolver: DirectoryFaceResolver(root: repoRoot))
         XCTAssertEqual(library.validateBundle(), [], "a bundled face is missing or too big")
-        XCTAssertEqual(library.installableOffline.count, 5)
+        XCTAssertEqual(library.installableOffline.count, 6)
     }
 
     func testSettingsAreAppliedToTheScript() throws {

@@ -1,12 +1,13 @@
 # Faces
 
-Cobwebs can install seven faces, listed in `Catalogue.swift` with their
-settings. Five live here; two are fetched from their own repositories because
+Cobwebs can install eight faces, listed in `Catalogue.swift` with their
+settings. Six live here; two are fetched from their own repositories because
 they state no licence (see `thirdparty/NOTICE.md`).
 
 | Face | Author | Licence | Here? |
 | --- | --- | --- | --- |
 | Notifications | Cobwebs | — | yes |
+| Sonnerie | Cobwebs | — | yes |
 | Metronome | Cobwebs | — | yes |
 | Coin Flip | Cobwebs | — | yes |
 | Simple Notifications | cbnathanael | CC0-1.0 | yes |
@@ -145,3 +146,68 @@ A short spin plays before the result, then a beep. The outcome comes from
 `HEAdS` and `tAILS` are spelled for a segment LCD — H, E, A, d, S, t, I and L
 all read cleanly. Check the emulator's **Character set** panel before changing
 them, since digit positions 4 and 6 remap some characters.
+
+## Sonnerie.js
+
+An hour chime and minute repeater in the striking-clock tradition.
+
+| Input | Does |
+| --- | --- |
+| **A** | Strike the time now: hours, quarters, then minutes past the quarter |
+| **A** hold | Next mode |
+| **L** | Silence what is striking |
+| **L** hold | Quiet hours on or off |
+
+### Modes
+
+| | Strikes |
+| --- | --- |
+| Off | Nothing until you ask |
+| Single strike | One strike on the hour |
+| Hour count | Three at three o'clock |
+| Quarters only | A quarter pair at each quarter, no hours |
+| **Petite sonnerie** | Hours at the hour, quarters at the quarters |
+| **Grande sonnerie** | Repeats the hour at every quarter, then the quarters |
+
+The names mean what they mean in watchmaking: a petite sonnerie strikes the
+hours at the hour and the quarters at the quarters; a grande sonnerie repeats
+the hour at every quarter. The **A** button is the repeater push, and it
+answers during quiet hours — you asked for it, so it tells you.
+
+### The two gongs
+
+A real repeater has two: a low gong for hours, a high one for minutes, and the
+pair together for each quarter. The Ollee has two beep lengths and no pitch
+control, so:
+
+| Part | Sound |
+| --- | --- |
+| Hour | `Ollee.beep()` — the long one, standing in for the low gong |
+| Quarter | `beep()` then `beepShort()` — the ding-dong pair |
+| Minute | `Ollee.beepShort()` — the short one, standing in for the high gong |
+
+10:52 therefore strikes ten long, three ding-dongs, and seven short.
+
+### Power
+
+The background subscription follows the mode. An hourly chime asks for
+`E_CLOCK_HOUR` and wakes the watch twelve times less often than a quarter mode,
+which needs `E_CLOCK_MINUTE`. Switching to Off unsubscribes from both.
+
+### Settings
+
+| Message | Meaning |
+| --- | --- |
+| `CHm<n>` | Mode `0`–`5` |
+| `CHh<n>` | `1` counts 1–12, `0` counts 0–23 |
+| `CHn<hhhh>` | Quiet hours, e.g. `CHn2208` for 22:00 to 08:00. Wraps midnight |
+| `CHq<0\|1>` | Quiet hours on or off |
+| `CHg<s><g>` | Strike gap, group gap, `1`–`9` |
+| `CHl<0\|1>` | Flash the LED with each strike |
+| `CHt` | Strike now |
+| `CHx` | Silence |
+
+### One thing to turn off
+
+The watch has its own hourly chime in Device Settings. Leave it on and both
+will sound.

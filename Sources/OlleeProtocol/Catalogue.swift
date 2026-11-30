@@ -9,14 +9,14 @@ import Foundation
 public enum Catalogue {
 
     public static var all: [FaceDefinition] {
-        [notifications, metronome, coinFlip,
+        [notifications, sonnerie, metronome, coinFlip,
          simpleNotifications, littleBattery,
          magicEightBall, metronomeSupreme]
     }
 
     /// Faces Cobwebs wrote, so they can be shipped and changed freely.
     public static var own: [FaceDefinition] {
-        [notifications, metronome, coinFlip]
+        [notifications, sonnerie, metronome, coinFlip]
     }
 
     public static func face(id: String) -> FaceDefinition? {
@@ -187,6 +187,90 @@ public enum Catalogue {
             "Opens silent. Press A to start it.",
             "Tilt is tap tempo, and optional: the buttons set everything.",
             "A running metronome needs a fast timer, which costs battery. It stops on exit and never runs in the background.",
+        ]
+    )
+
+    public static let sonnerie = FaceDefinition(
+        id: "cobwebs.sonnerie",
+        name: "Sonnerie",
+        summary: "Hour chime and minute repeater, from a single strike to grande sonnerie.",
+        author: "Cobwebs",
+        repository: "https://github.com/Grvnt18/Cobwebs",
+        license: nil,
+        source: .bundled(path: "Faces/Sonnerie.js"),
+        parameters: [
+            FaceParameter(
+                key: "mode",
+                title: "Striking",
+                help: "How the watch marks the time.",
+                kind: .choice(options: SonnerieMode.allCases.map {
+                    (label: $0.title, value: FaceValue.integer($0.rawValue))
+                }),
+                defaultValue: .integer(SonnerieMode.petite.rawValue),
+                patch: SourcePatch(find: "var mode = 4;", template: "var mode = {value};")
+            ),
+            FaceParameter(
+                key: "twelveHour",
+                title: "Count 1 to 12",
+                help: "Three strikes at three in the afternoon rather than fifteen.",
+                kind: .boolean,
+                defaultValue: .boolean(true),
+                patch: SourcePatch(find: "var twelveHour = true;", template: "var twelveHour = {value};")
+            ),
+            FaceParameter(
+                key: "quietFrom",
+                title: "Quiet from",
+                help: "The hour the chime goes silent.",
+                kind: .integer(range: 0...23, unit: "o'clock"),
+                defaultValue: .integer(22),
+                patch: SourcePatch(find: "var quietFrom = 22;", template: "var quietFrom = {value};")
+            ),
+            FaceParameter(
+                key: "quietTo",
+                title: "Quiet until",
+                help: "The hour it starts again. Wraps past midnight.",
+                kind: .integer(range: 0...23, unit: "o'clock"),
+                defaultValue: .integer(8),
+                patch: SourcePatch(find: "var quietTo = 8;", template: "var quietTo = {value};")
+            ),
+            FaceParameter(
+                key: "strikeGap",
+                title: "Strike spacing",
+                help: "Time between one strike and the next.",
+                kind: .integer(range: 1...9, unit: "×50 ms"),
+                defaultValue: .integer(7),
+                patch: SourcePatch(find: "var strikeGap = 7;", template: "var strikeGap = {value};")
+            ),
+            FaceParameter(
+                key: "groupGap",
+                title: "Group pause",
+                help: "The pause between hours, quarters and minutes.",
+                kind: .integer(range: 2...20, unit: "×50 ms"),
+                defaultValue: .integer(14),
+                patch: SourcePatch(find: "var groupGap = 14;", template: "var groupGap = {value};")
+            ),
+            FaceParameter(
+                key: "pairGap",
+                title: "Quarter ding-dong",
+                help: "The gap inside a quarter's two-gong pair.",
+                kind: .integer(range: 1...9, unit: "×50 ms"),
+                defaultValue: .integer(4),
+                patch: SourcePatch(find: "var pairGap = 4;", template: "var pairGap = {value};")
+            ),
+            FaceParameter(
+                key: "flashLED",
+                title: "Flash with each strike",
+                help: "Costs battery, but lets you count the strikes in the dark.",
+                kind: .boolean,
+                defaultValue: .boolean(false),
+                patch: SourcePatch(find: "var useLed = false;", template: "var useLed = {value};")
+            ),
+        ],
+        notes: [
+            "Press A for the repeater: hours, quarters, then minutes past the quarter — it answers during quiet hours too.",
+            "The watch has its own hourly chime in Device Settings. Turn that off or both will sound.",
+            "The background subscription follows the mode: an hourly chime wakes the watch once an hour, quarters wake it every minute.",
+            "Two beep lengths and no pitch control, so hours are the long gong, minutes the short, and a quarter is the pair.",
         ]
     )
 

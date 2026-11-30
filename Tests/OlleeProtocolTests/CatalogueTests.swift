@@ -18,7 +18,7 @@ final class CatalogueTests: XCTestCase {
 
     func testCatalogueIsWellFormed() {
         let all = Catalogue.all
-        XCTAssertEqual(all.count, 7)
+        XCTAssertEqual(all.count, 8)
         XCTAssertEqual(Set(all.map(\.id)).count, all.count, "ids must be unique")
         for face in all {
             XCTAssertFalse(face.name.isEmpty)
@@ -269,5 +269,109 @@ final class DeviceSettingsTests: XCTestCase {
             return XCTFail("expected a choice")
         }
         XCTAssertTrue(timeComplete, "the stock app states all three")
+    }
+}
+
+final class SonnerieTests: XCTestCase {
+
+    private func text(_ message: SonnerieMessage) -> String {
+        String(data: message.encoded(), encoding: .ascii)!
+    }
+
+    func testEncoding() {
+        XCTAssertEqual(text(.mode(.grande)), "CHm5")
+        XCTAssertEqual(text(.hourCounting(twelveHour: true)), "CHh1")
+        XCTAssertEqual(text(.quietHours(from: 22, to: 8)), "CHn2208")
+        XCTAssertEqual(text(.quietHours(from: 0, to: 6)), "CHn0006")
+        XCTAssertEqual(text(.gaps(strike: 7, group: 7)), "CHg77")
+        XCTAssertEqual(text(.strikeNow), "CHt")
+        XCTAssertEqual(text(.silence), "CHx")
+    }
+
+    func testEverySettingsWriteFitsOneWrite() {
+        for message in SonnerieSettings().messages() {
+            XCTAssertLessThanOrEqual(message.encoded().count, ForgeChannel.maxWriteBytes)
+        }
+    }
+
+    /// Petite strikes hours at the hour and quarters at the quarters.
+    func testPetiteSonnerie() {
+        let settings = SonnerieSettings(mode: .petite, quietHoursEnabled: false)
+        XCTAssertEqual(SonnerieStrike.scheduled(hour: 3, minute: 0, settings: settings),
+                       Array(repeating: .hour, count: 3))
+        XCTAssertEqual(SonnerieStrike.scheduled(hour: 3, minute: 45, settings: settings),
+                       Array(repeating: .quarter, count: 3))
+        XCTAssertEqual(SonnerieStrike.scheduled(hour: 3, minute: 20, settings: settings), [])
+    }
+
+    /// Grande repeats the hour at every quarter — the distinction that makes
+    /// it grande.
+    func testGrandeSonnerie() {
+        let settings = SonnerieSettings(mode: .grande, quietHoursEnabled: false)
+        let quarterTo = SonnerieStrike.scheduled(hour: 3, minute: 45, settings: settings)
+        XCTAssertEqual(quarterTo.filter { $0 == .hour }.count, 3)
+        XCTAssertEqual(quarterTo.filter { $0 == .quarter }.count, 3)
+
+        let onTheHour = SonnerieStrike.scheduled(hour: 3, minute: 0, settings: settings)
+        XCTAssertEqual(onTheHour, Array(repeating: .hour, count: 3))
+    }
+
+    func testHourCountingFollowsTheTwelveHourSetting() {
+        var settings = SonnerieSettings(mode: .hourly, quietHoursEnabled: false)
+        XCTAssertEqual(SonnerieStrike.scheduled(hour: 15, minute: 0, settings: settings).count, 3)
+        settings.twelveHour = false
+        XCTAssertEqual(SonnerieStrike.scheduled(hour: 15, minute: 0, settings: settings).count, 15)
+        settings.twelveHour = true
+        XCTAssertEqual(SonnerieStrike.scheduled(hour: 0, minute: 0, settings: settings).count, 12,
+                       "midnight strikes twelve, not zero")
+    }
+
+    func testQuietHoursWrapPastMidnight() {
+        let settings = SonnerieSettings(quietFrom: 22, quietTo: 8)
+        XCTAssertTrue(settings.isQuiet(hour: 23))
+        XCTAssertTrue(settings.isQuiet(hour: 3))
+        XCTAssertTrue(settings.isQuiet(hour: 22))
+        XCTAssertFalse(settings.isQuiet(hour: 8))
+        XCTAssertFalse(settings.isQuiet(hour: 14))
+    }
+
+    func testQuietHoursSilenceTheSchedule() {
+        let settings = SonnerieSettings(mode: .grande, quietFrom: 22, quietTo: 8)
+        XCTAssertEqual(SonnerieStrike.scheduled(hour: 23, minute: 0, settings: settings), [])
+        XCTAssertFalse(SonnerieStrike.scheduled(hour: 9, minute: 0, settings: settings).isEmpty)
+    }
+
+    /// The repeater push answers whenever you ask, which is the point of it.
+    func testRepeaterIgnoresQuietHours() {
+        let gongs = SonnerieStrike.onDemand(hour: 23, minute: 52)
+        XCTAssertFalse(gongs.isEmpty)
+        XCTAssertEqual(gongs.filter { $0 == .hour }.count, 11)
+        XCTAssertEqual(gongs.filter { $0 == .quarter }.count, 3)
+        XCTAssertEqual(gongs.filter { $0 == .minute }.count, 7)
+    }
+
+    func testRepeaterOnTheHourStrikesHoursOnly() {
+        XCTAssertEqual(SonnerieStrike.onDemand(hour: 12, minute: 0),
+                       Array(repeating: .hour, count: 12))
+    }
+
+    func testDescription() {
+        XCTAssertEqual(SonnerieStrike.describe([]), "Silent")
+        XCTAssertEqual(
+            SonnerieStrike.describe(SonnerieStrike.onDemand(hour: 10, minute: 52)),
+            "10 hours, 3 quarters, 7 minutes"
+        )
+        XCTAssertEqual(SonnerieStrike.describe(SonnerieStrike.onDemand(hour: 1, minute: 0)),
+                       "1 hour")
+    }
+
+    /// Only the quarter-striking modes need a wake-up every minute.
+    func testOnlyQuarterModesNeedMinuteEvents() {
+        XCTAssertFalse(SonnerieMode.hourly.needsMinuteEvents)
+        XCTAssertFalse(SonnerieMode.single.needsMinuteEvents)
+        XCTAssertFalse(SonnerieMode.off.needsMinuteEvents)
+        XCTAssertTrue(SonnerieMode.petite.needsMinuteEvents)
+        XCTAssertTrue(SonnerieMode.grande.needsMinuteEvents)
+        XCTAssertTrue(SonnerieMode.quarters.needsMinuteEvents)
     }
 }

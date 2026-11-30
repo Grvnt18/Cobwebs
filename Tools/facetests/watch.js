@@ -6,6 +6,8 @@
 
 'use strict';
 
+const RealDate = Date;
+
 function makeWatch() {
   const state = {
     now: 0, nextId: 1, timers: new Map(), log: [],
@@ -61,8 +63,22 @@ function makeWatch() {
     B_A: 0, B_L: 1, E_DOWN: 0, E_UP: 1,
     Math, String, isNaN, console,
     // Faces time things with the clock, as the docs require, so the harness
-    // has to drive the clock too.
-    Date: function () { return { getTime: () => state.now }; },
+    // drives the clock. UTC throughout, so a test reads the same wherever it
+    // runs; the watch's own getHours() is local, which for these purposes is
+    // the same thing.
+    Date: function () {
+      const d = new RealDate(state.now);
+      return {
+        getTime: () => state.now,
+        getHours: () => d.getUTCHours(),
+        getMinutes: () => d.getUTCMinutes(),
+        getSeconds: () => d.getUTCSeconds(),
+        getDay: () => d.getUTCDay(),
+        getDate: () => d.getUTCDate(),
+        getMonth: () => d.getUTCMonth(),
+        getFullYear: () => d.getUTCFullYear(),
+      };
+    },
   };
 
   return {

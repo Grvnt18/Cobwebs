@@ -34,7 +34,7 @@ secrets and the details are in `Docs/shipping.md`.
 
 ## Status
 
-Protocol layer and notification pipeline written. **109 tests passing on Swift
+Protocol layer and notification pipeline written. **120 tests passing on Swift
 5.10.1 / Linux.** The CoreBluetooth layer is not yet compiled and nothing has
 touched a real watch — see Caveats.
 
@@ -120,8 +120,8 @@ trigger, so WhatsApp, Slack and email can't drive it.
 
 ## Faces and settings
 
-`Catalogue` lists seven installable faces with typed, range-checked settings.
-Cobwebs' own Notifications, Metronome and Coin Flip, plus Simple Notifications and Little Battery (CC0,
+`Catalogue` lists eight installable faces with typed, range-checked settings.
+Cobwebs' own Notifications, Sonnerie, Metronome and Coin Flip, plus Simple Notifications and Little Battery (CC0,
 shipped in `Faces/thirdparty/`) and Magic Eight Ball and Metronome Supreme
 (no licence stated, so fetched from their own repositories rather than
 redistributed).
@@ -169,7 +169,7 @@ across several GATT operations is fine — the watch reassembles the stream.
 swift test
 ```
 
-109 tests, green on Swift 5.10.1. CI runs them on Linux and macOS, type-checks
+120 tests, green on Swift 5.10.1. CI runs them on Linux and macOS, type-checks
 the iOS-only targets with xcodebuild, and checks the watchface still parses and
 fits the watch's script limit.
 
