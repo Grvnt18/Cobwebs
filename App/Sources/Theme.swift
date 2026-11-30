@@ -55,16 +55,24 @@ struct Theme: Equatable, Identifiable {
     let numeralFont: Font
     let uppercaseLabels: Bool
 
+    /// A near-neutral with a slight green bias, so the LCD theme reads as the
+    /// device without introducing a hue anyone would call a colour.
+    static func grey(_ level: Double, green: Double = 0) -> Color {
+        Color(red: level, green: min(1, level + green), blue: level)
+    }
+
     static func of(_ kind: Kind, dark: Bool) -> Theme {
         switch kind {
         case .lcd:
+            // Faintly green rather than neutral grey: a segment LCD field has
+            // a cast, and the theme reads as the device without using colour.
             return Theme(
                 kind: .lcd,
-                background: dark ? Color(white: 0.09) : Color(white: 0.84),
-                surface: dark ? Color(white: 0.15) : Color(white: 0.90),
-                ink: dark ? Color(white: 0.92) : Color(white: 0.11),
-                inkDim: dark ? Color(white: 0.55) : Color(white: 0.42),
-                line: dark ? Color(white: 0.30) : Color(white: 0.62),
+                background: dark ? Theme.grey(0.088, green: 0.004) : Theme.grey(0.845, green: 0.012),
+                surface: dark ? Theme.grey(0.150, green: 0.004) : Theme.grey(0.900, green: 0.012),
+                ink: dark ? Theme.grey(0.922, green: 0.004) : Theme.grey(0.105, green: 0.004),
+                inkDim: dark ? Theme.grey(0.558, green: 0.004) : Theme.grey(0.428, green: 0.008),
+                line: dark ? Theme.grey(0.302, green: 0.004) : Theme.grey(0.620, green: 0.010),
                 emphasis: dark ? Color(white: 1.0) : Color(white: 0.0),
                 corner: 3,
                 border: 1.5,

@@ -21,6 +21,17 @@ committed, so it never conflicts and CI builds what you build. Four screens —
 Watch, Faces, Alerts, Settings — in three switchable monochrome themes.
 Deployment target is iOS 16, which App Intents requires.
 
+## Shipping
+
+```
+git tag v0.1.0 && git push origin v0.1.0
+```
+
+Tagging runs the **release** workflow: XcodeGen, archive with automatic signing
+against an App Store Connect API key, then export straight to TestFlight. The
+build number comes from the run number, so it always rises. Four repository
+secrets and the details are in `Docs/shipping.md`.
+
 ## Status
 
 Protocol layer and notification pipeline written. **109 tests passing on Swift
