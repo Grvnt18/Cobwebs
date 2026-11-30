@@ -51,6 +51,27 @@ T_READ_VERSION = 0x3F
 T_SET_VERSION  = 0x40
 T_CHUNK        = 0x41
 
+# Stock commands. See Docs/stock-protocol.md; community research, not vendor
+# documentation, so everything here is a hypothesis until the watch answers.
+T_VERSION   = 0x2A   # -> 0x4A, 36 bytes, battery millivolts at 32..35 BE
+T_ALARMS    = 0x2B   # -> 0x4B, 32 bytes
+T_NAME_READ = 0x2E   # -> 0x4E, six bytes space padded
+T_CONFIG    = 0x32   # -> 0x52, the 15-byte settings block
+T_FACES     = 0x37   # -> 0x57, 108 bytes, 18 records of six
+T_TIME      = 0x24   # -> 0x44, 8 bytes LE: epoch seconds, signed offset
+
+# Never send these. 0x20 has a branch that loops forever; 0x21 enters the
+# firmware updater and resets the watch; the rest overwrite state wholesale.
+FORBIDDEN = {
+    0x20: "reset/control, including a branch that loops indefinitely",
+    0x21: "enters the firmware updater and resets the watch",
+    0x33: "writes the whole settings block; read 0x32 first",
+    0x36: "rewrites the whole face list",
+}
+
+# Face ids 4-21 exist; only a few are named with any confidence.
+FACE_NAMES = {4: "Clock", 20: "Weather", 21: "Sunrise/Sunset"}
+
 SLOTS = ["A", "B", "C", "D"]
 MAX_SCRIPT = 8158
 CHUNK_BYTES = 200
@@ -544,6 +565,98 @@ async def cmd_watchdog(args):
             await scanner.stop()
 
 
+def decode_version(payload):
+    out = []
+    if len(payload) >= 36:
+        mv = int.from_bytes(payload[32:36], "big")
+        out.append(f"battery {mv} mV ({mv / 1000:.2f} V)")
+        ident = payload[:32]
+        out.append(f"identification {printable(ident).strip()!r}")
+    else:
+        out.append(f"expected 36 bytes, got {len(payload)}")
+    return out
+
+
+def decode_time(payload):
+    if len(payload) < 8:
+        return [f"expected 8 bytes, got {len(payload)}"]
+    epoch = int.from_bytes(payload[0:4], "little")
+    offset = int.from_bytes(payload[4:8], "little", signed=True)
+    import datetime
+    when = datetime.datetime.utcfromtimestamp(epoch).strftime("%Y-%m-%d %H:%M:%S")
+    return [f"watch clock {when} (local-equivalent epoch {epoch})",
+            f"stored offset {offset} s ({offset / 3600:+.2f} h)"]
+
+
+def decode_config(payload):
+    out = [f"{len(payload)} bytes: {hx(payload)}"]
+    if len(payload) > 3:
+        out.append(f"byte 3 = 0x{payload[3]:02x}; audio mute bit (0x10) is "
+                   f"{'SET' if payload[3] & 0x10 else 'clear'}")
+    out.append("bit meanings beyond audio mute are not established — capture "
+               "the stock app toggling one setting to map more")
+    return out
+
+
+def decode_faces(payload):
+    if len(payload) % 6:
+        return [f"expected a multiple of 6 bytes, got {len(payload)}"]
+    out = [f"{len(payload) // 6} faces"]
+    out.append(f"  {'ID':>3}  {'NAME':<16} {'DIS?':<5} {'OFF':<4} {'ORD?':<5} {'FAV':<4} ORDER")
+    records = []
+    for i in range(0, len(payload), 6):
+        ident, can_disable, disabled, can_order, favourite, order = payload[i:i + 6]
+        records.append((order, ident, can_disable, disabled, can_order, favourite))
+    for order, ident, can_disable, disabled, can_order, favourite in sorted(records):
+        name = FACE_NAMES.get(ident, "")
+        out.append(f"  {ident:>3}  {name:<16} {can_disable:<5} "
+                   f"{'yes' if disabled else 'no':<4} {can_order:<5} "
+                   f"{'yes' if favourite else 'no':<4} {order}")
+    out.append("  raw bytes per record: id, canBeDisabled, isDisabled, "
+               "canBeOrdered, isFavorite, order")
+    return out
+
+
+async def cmd_stock(args):
+    """Read everything the stock protocol will tell us. Reads only."""
+    BleakClient, _ = _bleak()
+    queries = [
+        ("Version and battery", T_VERSION, b"", decode_version, 5.0),
+        ("Watch clock", T_TIME, b"", decode_time, 4.0),
+        ("Name tag", T_NAME_READ, b"", lambda p: [repr(printable(p))], 4.0),
+        ("Configuration block", T_CONFIG, b"", decode_config, 5.0),
+        ("Face list", T_FACES, b"", decode_faces, 6.0),
+        ("Alarms", T_ALARMS, b"", lambda p: [f"{len(p)} bytes: {hx(p)}"], 5.0),
+    ]
+
+    print(f"Connecting to {args.address} ...")
+    async with BleakClient(args.address, timeout=30.0) as client:
+        print("Connected. Every query below only reads.\n")
+        link = Link(client, verbose=not args.quiet)
+        await link.start()
+
+        print("\n-- probe --")
+        if await link.request(T_PROBE, b"", 5.0) is None:
+            print("\nThe Forge probe got no answer. Carrying on: the stock "
+                  "commands are separate and may still work.")
+
+        answered = 0
+        for label, target, payload, decode, timeout in queries:
+            print(f"\n-- {label}  (0x{target:02X}) --")
+            reply = await link.request(target, payload, timeout)
+            if reply is None:
+                print("  no answer: this firmware may not have that command")
+                continue
+            answered += 1
+            for line in decode(reply):
+                print(f"  {line}")
+
+        print(f"\n{answered} of {len(queries)} stock commands answered.")
+        if answered == 0:
+            print("None answered. Either the framing differs on this firmware, "
+                  "or something else holds the link.")
+
+
 async def cmd_raw(args):
     """Send any target with any payload and show the reply.
 
@@ -556,6 +669,9 @@ async def cmd_raw(args):
     payload = bytes.fromhex(args.payload.replace(" ", "")) if args.payload else b""
     if not 0 <= target <= 0xFF:
         sys.exit("Target must be one byte.")
+    if target in FORBIDDEN and not args.force:
+        sys.exit(f"Target 0x{target:02X} is on the do-not-send list: "
+                 f"{FORBIDDEN[target]}.\nPass --force only if you are certain.")
 
     print(f"target 0x{target:02X}, payload {hx(payload) or '(empty)'} "
           f"({len(payload)} bytes), expecting a reply on 0x{(target + 0x20) & 0xFF:02X}")
@@ -646,12 +762,17 @@ def main():
     p.add_argument("--gap", type=float, default=5.0, help="reconnect mode: pause between")
     p.set_defaults(run=cmd_watchdog)
 
+    p = sub.add_parser("stock", help="read version, battery, clock, name tag, settings, faces, alarms (read-only)")
+    p.add_argument("address")
+    p.set_defaults(run=cmd_stock)
+
     p = sub.add_parser("raw", help="send an arbitrary target and payload (writes)")
     p.add_argument("address")
     p.add_argument("target", help="one byte in hex, e.g. 3d")
     p.add_argument("payload", nargs="?", default="", help="hex bytes, e.g. '00 01'")
     p.add_argument("--timeout", type=float, default=4.0)
     p.add_argument("--yes", action="store_true", help="skip the confirmation")
+    p.add_argument("--force", action="store_true", help="allow a target on the do-not-send list")
     p.set_defaults(run=cmd_raw)
 
     p = sub.add_parser("selftest", help="check the framing; needs no watch and no bleak")

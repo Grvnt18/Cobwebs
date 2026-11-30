@@ -132,6 +132,13 @@ Anchors must match exactly once or it throws, which keeps an upstream change
 from silently producing a face whose settings do nothing. See
 `Faces/README.md`.
 
+## The stock protocol
+
+`Docs/stock-protocol.md` collects what is known of the official app's command
+set — configuration block, face list, name tag, alarms, time, battery — mostly
+from third-party firmware research rather than vendor documentation. Most of it
+is readable from a Steam Deck with `ollee_probe.py stock`, no capture needed.
+
 ## Device settings
 
 `DeviceSettings` models the 29 settings the stock app's Device Settings screen

@@ -71,6 +71,15 @@ watch is not changed. If all four answer, the framing, CRC and reply
 convention are confirmed on hardware.
 
 ```
+./venv/bin/python ollee_probe.py stock AA:BB:CC:DD:EE:FF
+```
+Reads the stock protocol: version and battery voltage, the watch clock and its
+offset, the name tag, the 15-byte settings block, the full face list and the
+alarm data. Read-only, and the most informative single command in the tool —
+the face list alone answers what faces the watch has, which are enabled and in
+what order. See `Docs/stock-protocol.md`.
+
+```
 ./venv/bin/python ollee_probe.py install AA:BB:CC:DD:EE:FF Faces/CoinFlip.js --slot B --name Coin
 ```
 The first operation that **writes**. Runs the whole sequence: probe, read the
@@ -86,6 +95,14 @@ for testing).
 Writes a `CN` notification to the Forge channel and listens for anything the
 face sends back. The face must be loaded and listening for `E_BLE_RX`.
 `--raw` sends the text with no header, for faces with their own protocol.
+
+```
+./venv/bin/python ollee_probe.py raw AA:BB:CC:DD:EE:FF 2e
+```
+Sends any target and payload and prints the reply as hex, text and decimal.
+Four targets are refused without `--force`: `0x20` (loops forever), `0x21`
+(enters the firmware updater), `0x33` and `0x36` (overwrite settings and the
+face list wholesale).
 
 ### What each step settles
 
