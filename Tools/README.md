@@ -103,6 +103,21 @@ those, quit the Ollee app, and record it:
 `solve` matches each moved bit to the setting whose round signature matches.
 Pickers and times are not booleans, so do those few with `--save` / `--diff`.
 
+All 22 toggles are already mapped, so `config` now prints them by name:
+
+```
+./venv/bin/python ollee_probe.py config <ADDRESS>
+```
+
+And one can be changed, with the block read, one bit moved, written and read
+back to verify:
+
+```
+./venv/bin/python ollee_probe.py set <ADDRESS> gestures on
+```
+
+It refuses if the read-back does not match what it sent.
+
 ```
 ./venv/bin/python ollee_probe.py install AA:BB:CC:DD:EE:FF Faces/CoinFlip.js --slot B --name Coin
 ```

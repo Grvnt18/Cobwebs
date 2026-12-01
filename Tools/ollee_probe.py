@@ -668,12 +668,23 @@ def decode_time(payload):
 
 
 def decode_config(payload):
-    out = [f"{len(payload)} bytes: {hx(payload)}"]
-    if len(payload) > 3:
-        out.append(f"byte 3 = 0x{payload[3]:02x}; audio mute bit (0x10) is "
-                   f"{'SET' if payload[3] & 0x10 else 'clear'}")
-    out.append("bit meanings beyond audio mute are not established — capture "
-               "the stock app toggling one setting to map more")
+    out = [f"{len(payload)} bytes: {hx(payload)}", ""]
+    for name, (byte, mask) in sorted(CONFIG_MAP.items(), key=lambda kv: kv[1]):
+        if byte >= len(payload):
+            continue
+        state = "on " if payload[byte] & mask else "off"
+        out.append(f"  {state}  {name}")
+    out.append("")
+    unclaimed = []
+    for byte in range(min(4, len(payload))):
+        for bit in range(8):
+            mask = 1 << bit
+            if payload[byte] & mask and name_for(byte, mask) is None:
+                unclaimed.append(f"byte {byte} bit 0x{mask:02x}")
+    if unclaimed:
+        out.append("set but unmapped: " + ", ".join(unclaimed))
+    if len(payload) > 4:
+        out.append(f"bytes 4+: {hx(payload[4:])}  (pickers and times, unmapped)")
     return out
 
 
@@ -734,6 +745,43 @@ async def cmd_stock(args):
         if answered == 0:
             print("None answered. Either the framing differs on this firmware, "
                   "or something else holds the link.")
+
+
+# Mapped on hardware, 1 Dec 2026, firmware 02.02.0000.01.13. Polarity is
+# plain: the bit is set when the setting is on.
+CONFIG_MAP = {
+    "Night mode DND":           (0, 0x01),
+    "EL Bluetooth Safe Mode":   (0, 0x02),
+    "Screen saver":             (0, 0x08),
+    "Backlight tilt":           (1, 0x01),
+    "Bluetooth chime":          (1, 0x02),
+    "Step count accuracy mode": (1, 0x08),
+    "Bluetooth triple tap":     (1, 0x20),
+    "Favorite glance":          (1, 0x40),
+    "Alarm flip snooze":        (1, 0x80),
+    "Heart rate tilt":          (2, 0x04),
+    "Animations":               (2, 0x08),
+    "Hold for home":            (2, 0x10),
+    "Bluetooth always on":      (2, 0x20),
+    "Events - Counter enable":  (2, 0x40),
+    "Events - Stopwatch enable": (2, 0x80),
+    "Motion":                   (3, 0x01),
+    "Face timeout disable":     (3, 0x02),
+    "Temperature":              (3, 0x04),
+    "Gestures":                 (3, 0x08),
+    "Audio mute":               (3, 0x10),
+    "Step count chime":         (3, 0x20),
+    "Auto sleep":               (3, 0x40),
+}
+
+T_CONFIG_WRITE = 0x33
+
+
+def name_for(byte, mask):
+    for name, (b, m) in CONFIG_MAP.items():
+        if b == byte and m == mask:
+            return name
+    return None
 
 
 # The boolean settings, in the order the Ollee app shows them. Only toggles:
@@ -912,12 +960,81 @@ async def cmd_config(args):
                   "app had not written it yet when you read again.")
             return
         print(f"\n{len(changed)} byte(s) changed:")
+        named = []
         for i in changed:
             diff = before[i] ^ payload[i]
-            bits = [f"0x{1 << b:02x}" for b in range(8) if diff >> b & 1]
-            print(f"  byte {i:>2}: 0x{before[i]:02x} -> 0x{payload[i]:02x}   "
-                  f"bit(s) {', '.join(bits)}")
-        print("\nWrite that down against the setting you changed, and repeat.")
+            for bit in range(8):
+                mask = 1 << bit
+                if not diff & mask:
+                    continue
+                was = "on" if before[i] & mask else "off"
+                now_ = "on" if payload[i] & mask else "off"
+                label = name_for(i, mask)
+                if label:
+                    named.append(f"  {label}: {was} -> {now_}")
+                else:
+                    named.append(f"  byte {i} bit 0x{mask:02x}: {was} -> {now_}  (unmapped)")
+        print("\n".join(named))
+        if args.diff == "round0":
+            print("\nTo put the watch back as it was, flip each of those in the "
+                  "Ollee app.")
+
+
+async def cmd_set(args):
+    """Change one setting: read the block, move one bit, write it, verify."""
+    BleakClient, _ = _bleak()
+    matches = [n for n in CONFIG_MAP if args.setting.lower() in n.lower()]
+    if len(matches) != 1:
+        print("Name one setting. Candidates:" if matches else "No setting matches that.")
+        for name in (matches or sorted(CONFIG_MAP)):
+            print(f"  {name}")
+        sys.exit(1)
+    name = matches[0]
+    byte, mask = CONFIG_MAP[name]
+    want = args.value.lower() in ("on", "true", "1", "yes")
+
+    print(f"Connecting to {args.address} ...")
+    async with BleakClient(args.address, timeout=30.0) as client:
+        link = Link(client, verbose=False)
+        await link.start()
+
+        before = await link.request(T_CONFIG, b"", 5.0)
+        if before is None:
+            sys.exit("The watch did not answer 0x32, so there is nothing safe to write.")
+        if byte >= len(before):
+            sys.exit(f"The map puts {name} at byte {byte}, past this "
+                     f"{len(before)}-byte block.")
+
+        current = bool(before[byte] & mask)
+        print(f"\n{name} is currently {'on' if current else 'off'}.")
+        if current == want:
+            print("Already there; nothing to write.")
+            return
+
+        updated = bytearray(before)
+        updated[byte] = updated[byte] | mask if want else updated[byte] & ~mask
+        print(f"before: {hx(before)}")
+        print(f"after : {hx(bytes(updated))}")
+        print(f"\nOne bit moves: byte {byte}, 0x{mask:02x}.")
+
+        if not args.yes:
+            if input("Write it? [y/N] ").strip().lower() != "y":
+                sys.exit("Not written.")
+
+        reply = await link.request(T_CONFIG_WRITE, bytes(updated), 6.0)
+        if reply is None:
+            print("\nNo acknowledgement of the write. Reading back anyway.")
+
+        check = await link.request(T_CONFIG, b"", 5.0)
+        if check is None:
+            sys.exit("Could not read back. Check the watch before writing again.")
+        if bytes(check) == bytes(updated):
+            print(f"\nVerified: {name} is now {'on' if want else 'off'}.")
+        else:
+            print(f"\nRead-back does not match what was sent.")
+            print(f"  wanted: {hx(bytes(updated))}")
+            print(f"  got   : {hx(check)}")
+            print("Stop and work out why before writing again.")
 
 
 async def cmd_raw(args):
@@ -1048,6 +1165,13 @@ def main():
     p.add_argument("--round", type=int, metavar="N",
                    help="record round N of the grouped plan")
     p.set_defaults(run=cmd_config)
+
+    p = sub.add_parser("set", help="change one mapped setting (writes)")
+    p.add_argument("address")
+    p.add_argument("setting", help="part of a setting's name, e.g. 'gestures'")
+    p.add_argument("value", choices=["on", "off"])
+    p.add_argument("--yes", action="store_true", help="skip the confirmation")
+    p.set_defaults(run=cmd_set)
 
     p = sub.add_parser("plan", help="the fast way to map the settings block")
     p.set_defaults(run=cmd_plan, sync=True)
