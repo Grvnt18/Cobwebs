@@ -881,6 +881,82 @@ def cmd_solve(args):
               "written them before the next read.")
 
 
+# Targets we already understand, so a survey can skip them.
+KNOWN_TARGETS = {
+    0x23: "set time", 0x24: "read time", 0x25: "write alarm (33 bytes)",
+    0x2A: "read version and battery", 0x2B: "read alarms",
+    0x2E: "read name tag", 0x2F: "write name tag",
+    0x32: "read settings", 0x33: "write settings",
+    0x36: "write face list", 0x37: "read face list",
+    0x38: "remote button press", 0x3A: "write weather forecast",
+    0x39: "forge probe", 0x3D: "forge read slot name",
+    0x3E: "forge write slot name", 0x3F: "forge read version",
+    0x40: "forge write version", 0x41: "forge script chunk",
+}
+
+# Never send these, with or without a payload.
+NEVER_SURVEY = {
+    0x20: "reset and control, with a branch that loops indefinitely",
+    0x21: "enters the firmware updater and resets the watch",
+}
+
+
+async def cmd_survey(args):
+    """Ask every unknown target, with no payload, and see what answers.
+
+    The watch refuses what it does not support, answering on target 0x01 with
+    a code, so an empty request to an unknown target is usually inert. Usually
+    is not always: 0x20 and 0x21 are known to reset the watch or put it in the
+    firmware updater, and they are never sent.
+    """
+    BleakClient, _ = _bleak()
+    low, high = int(args.start, 16), int(args.end, 16)
+    targets = [t for t in range(low, high + 1)
+               if t not in NEVER_SURVEY
+               and (args.include_known or t not in KNOWN_TARGETS)]
+
+    print(f"Surveying 0x{low:02X}-0x{high:02X} with an empty payload.")
+    print(f"  {len(targets)} target(s) to try")
+    print(f"  skipping {', '.join('0x%02X' % t for t in sorted(NEVER_SURVEY))} "
+          "— these reset the watch")
+    if not args.include_known:
+        print(f"  skipping {len(KNOWN_TARGETS)} already understood")
+    print("\nWatch the watch while this runs. If anything changes on its "
+          "screen, or it disconnects, stop and say which target was last.\n")
+
+    if not args.yes:
+        if input("Go? [y/N] ").strip().lower() != "y":
+            sys.exit("Not started.")
+
+    answered, refused, silent = [], [], []
+    print(f"\nConnecting to {args.address} ...")
+    async with BleakClient(args.address, timeout=30.0) as client:
+        link = Link(client, verbose=False)
+        await link.start()
+        for target in targets:
+            reply = await link.request(target, b"", args.timeout)
+            if reply is None:
+                # The error path already printed; tell them apart by re-asking
+                # nothing — a refusal prints, a silence does not.
+                silent.append(target)
+                print(f"  0x{target:02X}  no answer")
+            else:
+                answered.append((target, reply))
+                print(f"  0x{target:02X}  ANSWERED {len(reply)}B  {hx(reply)}"
+                      f"  {printable(reply)!r}")
+            await asyncio.sleep(args.gap)
+
+    print("\n" + "=" * 56)
+    print(f"{len(answered)} answered, {len(silent)} silent or refused")
+    if answered:
+        print("\nWorth following up — these took an empty request and replied:")
+        for target, reply in answered:
+            print(f"  0x{target:02X} -> 0x{(target + 0x20) & 0xFF:02X}  "
+                  f"{len(reply)} bytes")
+        print("\nA reply to an empty request usually means a read. Compare the "
+              "payload against what the app shows.")
+
+
 async def cmd_config(args):
     """Read the settings block, and diff it against a saved copy.
 
@@ -1178,6 +1254,17 @@ def main():
 
     p = sub.add_parser("solve", help="turn the recorded rounds into a bit map")
     p.set_defaults(run=cmd_solve, sync=True)
+
+    p = sub.add_parser("survey", help="ask unknown targets with no payload (read-ish)")
+    p.add_argument("address")
+    p.add_argument("--start", default="22", help="first target in hex")
+    p.add_argument("--end", default="4f", help="last target in hex")
+    p.add_argument("--timeout", type=float, default=2.5)
+    p.add_argument("--gap", type=float, default=0.4, help="pause between targets")
+    p.add_argument("--include-known", action="store_true",
+                   help="also re-ask the targets we already understand")
+    p.add_argument("--yes", action="store_true")
+    p.set_defaults(run=cmd_survey)
 
     p = sub.add_parser("raw", help="send an arbitrary target and payload (writes)")
     p.add_argument("address")
