@@ -34,7 +34,7 @@ secrets and the details are in `Docs/shipping.md`.
 
 ## Status
 
-Protocol layer and notification pipeline written. **122 tests passing on Swift
+Protocol layer and notification pipeline written. **135 tests passing on Swift
 5.10.1 / Linux.**
 
 **The protocol is confirmed on hardware.** On 1 December 2026 a real watch
@@ -151,12 +151,15 @@ is readable from a Steam Deck with `ollee_probe.py stock`, no capture needed.
 `DeviceSettings` models the 29 settings the stock app's Device Settings screen
 controls, grouped as it groups them, with their types and value domains.
 
-**One of the 29 has a known command** (the name tag, `0x2F`). The rest are
-modelled but not writable: their target bytes are undiscovered. See
-`Docs/device-settings.md` for what is known about the command space, the
-capture plan to fill it in, and the open question of whether settings are
-written one per command or as a single block — which changes the
-implementation substantially.
+Settings are **one packed 17-byte block**: `0x32` reads it, `0x33` writes it
+whole. So changing one setting is read, change a bit, write back — and writing
+a block cached earlier would silently revert anything changed on the watch
+since. `ConfigBlock` carries the time it was read and `ConfigWriter` refuses
+one older than 30 seconds, so that mistake cannot be made by accident.
+
+Which bit is which is still being mapped. `ollee_probe.py plan` does it in five
+reads rather than twenty-two. Until a bit is confirmed against hardware,
+`ConfigWriter` refuses to write it at all.
 
 ## Usage
 
@@ -183,7 +186,7 @@ across several GATT operations is fine — the watch reassembles the stream.
 swift test
 ```
 
-122 tests, green on Swift 5.10.1. CI runs them on Linux and macOS, type-checks
+135 tests, green on Swift 5.10.1. CI runs them on Linux and macOS, type-checks
 the iOS-only targets with xcodebuild, and checks the watchface still parses and
 fits the watch's script limit.
 
