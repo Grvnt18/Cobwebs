@@ -185,29 +185,79 @@ class Link:
 
 # ------------------------------------------------------------- subcommands
 
+def _marks(adv):
+    out = []
+    uuids = [u.lower() for u in (adv.service_uuids or [])]
+    if NUS_SERVICE in uuids:
+        out.append("NUS")
+    if FORGE_SERVICE in uuids:
+        out.append("FORGE")
+    if ANCS_SERVICE in uuids:
+        out.append("ANCS-solicited")
+    return out
+
+
+def _print_rows(found, detail=False):
+    rows = sorted(found.values(), key=lambda t: -t[1].rssi)
+    print(f"{'ADDRESS':<20} {'RSSI':>5}  NAME")
+    print("-" * 60)
+    for device, adv in rows:
+        name = adv.local_name or device.name or "(no name)"
+        marks = _marks(adv)
+        # A watch on your wrist beside the Deck reads about -45. Anything
+        # weaker than about -65 is further away than your own arm.
+        if adv.rssi > -60:
+            marks.append("VERY CLOSE")
+        suffix = ("  [" + ", ".join(marks) + "]") if marks else ""
+        print(f"{device.address:<20} {adv.rssi:>5}  {name}{suffix}")
+        if detail:
+            if adv.service_uuids:
+                print(f"{'':<20} {'':>5}    services: {', '.join(adv.service_uuids)}")
+            for company, data in (adv.manufacturer_data or {}).items():
+                print(f"{'':<20} {'':>5}    manufacturer 0x{company:04x}: {hx(bytes(data))}")
+
+
 async def cmd_scan(args):
     _, BleakScanner = _bleak()
-    print(f"Scanning {args.seconds}s ...\n")
+
+    if args.compare:
+        print("Finding the watch by what changes.\n")
+        print(f"Step 1: leave the watch's Bluetooth OFF. Scanning {args.seconds:.0f}s ...")
+        before = await BleakScanner.discover(timeout=args.seconds, return_adv=True)
+        print(f"  {len(before)} devices around you.\n")
+        input("Step 2: turn Bluetooth ON at the watch, then press Enter ... ")
+        print(f"\nScanning {args.seconds:.0f}s again ...")
+        after = await BleakScanner.discover(timeout=args.seconds, return_adv=True)
+
+        new = {a: v for a, v in after.items() if a not in before}
+        print(f"  {len(after)} devices, {len(new)} of them new.\n")
+        if not new:
+            print("Nothing new appeared. Either Bluetooth did not come on at the "
+                  "watch, or it stopped advertising before the second scan "
+                  "finished — try again and scan straight after switching it on.")
+            return
+        print("New since you switched it on:\n")
+        _print_rows(new, detail=True)
+        best = max(new.values(), key=lambda t: t[1].rssi)
+        print(f"\nMost likely your watch: {best[0].address}  ({best[1].rssi} dBm)")
+        print(f"\nNext: ollee_probe.py gatt {best[0].address}")
+        return
+
+    print(f"Scanning {args.seconds:.0f}s ...\n")
     found = await BleakScanner.discover(timeout=args.seconds, return_adv=True)
     if not found:
         print("Nothing seen. Bluetooth on? Watch awake?")
         return
-    rows = sorted(found.values(), key=lambda t: -t[1].rssi)
-    print(f"{'ADDRESS':<20} {'RSSI':>5}  NAME")
-    print("-" * 56)
-    for device, adv in rows:
-        name = adv.local_name or device.name or "(no name)"
-        marks = []
-        uuids = [u.lower() for u in (adv.service_uuids or [])]
-        if NUS_SERVICE in uuids:
-            marks.append("NUS")
-        if FORGE_SERVICE in uuids:
-            marks.append("FORGE")
-        if ANCS_SERVICE in uuids:
-            marks.append("ANCS-solicited")
-        suffix = ("  [" + ", ".join(marks) + "]") if marks else ""
-        print(f"{device.address:<20} {adv.rssi:>5}  {name}{suffix}")
-    print("\nThen: ollee_probe.py gatt <ADDRESS>")
+    _print_rows(found, detail=args.detail)
+    close = [t for t in found.values() if t[1].rssi > -60]
+    print()
+    if not close:
+        print("Nothing closer than about -60 dBm. A watch on your wrist beside")
+        print("the Deck reads around -45, so yours is probably not advertising.")
+        print("Turn Bluetooth on at the watch, then run:")
+        print("  ollee_probe.py scan --compare")
+    else:
+        print("Then: ollee_probe.py gatt <ADDRESS>")
 
 
 async def cmd_gatt(args):
@@ -792,6 +842,11 @@ def main():
 
     p = sub.add_parser("scan", help="list nearby BLE devices (read-only)")
     p.add_argument("--seconds", type=float, default=12.0)
+    p.add_argument("--detail", action="store_true",
+                   help="also show advertised services and manufacturer data")
+    p.add_argument("--compare", action="store_true",
+                   help="scan, wait while you switch the watch on, scan again, "
+                        "and show what appeared")
     p.set_defaults(run=cmd_scan)
 
     p = sub.add_parser("gatt", help="dump services and characteristics (read-only)")
