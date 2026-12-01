@@ -177,8 +177,9 @@ answers during quiet hours — you asked for it, so it tells you.
 ### The two gongs
 
 A real repeater has two: a low gong for hours, a high one for minutes, and the
-pair together for each quarter. The Ollee has two beep lengths and no pitch
-control, so:
+pair together for each quarter. A Forge face has only `Ollee.beep()` and
+`Ollee.beepShort()` — the watch's own alarm engine plays pitched RTTTL
+melodies, but that is not exposed to faces. So:
 
 | Part | Sound |
 | --- | --- |

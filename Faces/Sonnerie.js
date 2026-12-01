@@ -4,8 +4,9 @@
 // watch with two beep lengths and no pitch control.
 //
 // A real repeater uses two gongs: a low tone for hours, a high tone for
-// minutes, and a high-low pair for each quarter. The Ollee has Ollee.beep()
-// (longer) and Ollee.beepShort() (very short) and nothing else, so:
+// minutes, and a high-low pair for each quarter. The watch's alarm engine does
+// play pitched melodies, but a Forge face gets only Ollee.beep() (longer) and
+// Ollee.beepShort() (very short), so:
 //
 //   hour     beep()                 the "low" gong
 //   quarter  beep() + beepShort()   the ding-dong pair

@@ -2,9 +2,10 @@ import Foundation
 
 /// One beep in a pattern: how long it sounds, and the silence after it.
 ///
-/// The watch offers two beep lengths and nothing else — there is no pitch or
-/// note control in the Ollee API — so a pattern is built from long and short
-/// beeps separated by gaps.
+/// A Forge face gets two beep lengths and nothing else. The watch's alarm
+/// engine plays pitched RTTTL melodies with a selectable instrument, but that
+/// is not exposed to faces, so a pattern is built from long and short beeps
+/// separated by gaps.
 public struct ToneStep: Equatable {
     /// `true` uses `Ollee.beepShort()`, `false` uses `Ollee.beep()`.
     public var isShort: Bool

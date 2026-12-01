@@ -269,3 +269,16 @@ screenshots showed them on.
 Two explanations, and they need telling apart before anything is written:
 either those screenshots were simply out of date, or some bits are stored
 inverted. One read with the app open beside it settles it.
+
+
+# Beyond the settings block
+
+`Docs/app-surface.md` inventories what else the official app controls —
+alarms, the daily-alarm slots, timer presets, weekday names, world time,
+location and tide, the steps goal and pulsometer. None of those commands are
+mapped yet, and together they are what an all-in-one still has to cover.
+
+Two findings from those screens are worth repeating here. The app's Forge
+screen shows **three slots**, confirming the error-5 result from the other
+direction. And the watch plays **RTTTL melodies with a selectable instrument**
+for alarms, so the hardware has pitch even though Forge faces do not.

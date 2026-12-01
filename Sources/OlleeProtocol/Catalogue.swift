@@ -268,9 +268,9 @@ public enum Catalogue {
         ],
         notes: [
             "Press A for the repeater: hours, quarters, then minutes past the quarter — it answers during quiet hours too.",
-            "The watch has its own hourly chime in Device Settings. Turn that off or both will sound.",
+            "The watch has its own hourly chime, with its own active-hours window, in the Alarms screen. Turn it off or both will sound.",
             "The background subscription follows the mode: an hourly chime wakes the watch once an hour, quarters wake it every minute.",
-            "Two beep lengths and no pitch control, so hours are the long gong, minutes the short, and a quarter is the pair.",
+            "A face gets two beep lengths and no pitch, so hours are the long gong, minutes the short, and a quarter is the pair. The watch's alarm engine does play melodies; faces cannot reach it.",
         ]
     )
 
