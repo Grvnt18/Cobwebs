@@ -743,6 +743,18 @@ async def cmd_selftest(args):
 
 # -------------------------------------------------------------------- main
 
+PLACEHOLDER = "AA:BB:CC:DD:EE:FF"
+
+
+def check_address(args):
+    """The examples all use a placeholder, which is easy to paste by mistake."""
+    address = getattr(args, "address", None)
+    if address and address.upper() == PLACEHOLDER:
+        sys.exit(f"{PLACEHOLDER} is the example address from the docs, not your "
+                 "watch.\n\nRun this first to find the real one:\n"
+                 "  ollee_probe.py scan")
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Probe an Ollee Watch's BLE protocol.",
@@ -809,6 +821,7 @@ def main():
     p.set_defaults(run=cmd_notify)
 
     args = parser.parse_args()
+    check_address(args)
     try:
         asyncio.run(args.run(args))
     except KeyboardInterrupt:
