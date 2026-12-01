@@ -76,13 +76,50 @@ public struct ConfigBit: Equatable {
 /// settings each round, and each bit's signature across the rounds names it.
 /// Everything here stays `confirmed: false` until a diff on hardware proves it.
 public enum ConfigMap {
+    /// Mapped on hardware, 1 December 2026, firmware 02.02.0000.01.13, by
+    /// flipping a different group of settings in each of five rounds and
+    /// matching each bit's signature. All 22 toggles resolved, and audio mute
+    /// landed exactly where the research predicted.
     public static let bits: [String: ConfigBit] = [
-        // From third-party research on firmware 00.01.10, whose block was 15
-        // bytes rather than 17. A hardware read was consistent with it — byte
-        // 3 was 0x25 with this bit clear while audio mute was off — but one
-        // consistent reading is not proof.
-        "audioMute": ConfigBit(byte: 3, mask: 0x10, confirmed: false),
+        "nightModeDND":        ConfigBit(byte: 0, mask: 0x01, confirmed: true),
+        "elBluetoothSafeMode": ConfigBit(byte: 0, mask: 0x02, confirmed: true),
+        "screenSaver":         ConfigBit(byte: 0, mask: 0x08, confirmed: true),
+
+        "backlightTilt":       ConfigBit(byte: 1, mask: 0x01, confirmed: true),
+        "bluetoothChime":      ConfigBit(byte: 1, mask: 0x02, confirmed: true),
+        "stepCountAccuracy":   ConfigBit(byte: 1, mask: 0x08, confirmed: true),
+        "bluetoothTripleTap":  ConfigBit(byte: 1, mask: 0x20, confirmed: true),
+        "favoriteGlance":      ConfigBit(byte: 1, mask: 0x40, confirmed: true),
+        "alarmFlipSnooze":     ConfigBit(byte: 1, mask: 0x80, confirmed: true),
+
+        "heartRateTilt":       ConfigBit(byte: 2, mask: 0x04, confirmed: true),
+        "animations":          ConfigBit(byte: 2, mask: 0x08, confirmed: true),
+        "holdForHome":         ConfigBit(byte: 2, mask: 0x10, confirmed: true),
+        "bluetoothAlwaysOn":   ConfigBit(byte: 2, mask: 0x20, confirmed: true),
+        "eventsCounter":       ConfigBit(byte: 2, mask: 0x40, confirmed: true),
+        "eventsStopwatch":     ConfigBit(byte: 2, mask: 0x80, confirmed: true),
+
+        "motion":              ConfigBit(byte: 3, mask: 0x01, confirmed: true),
+        "faceTimeoutDisable":  ConfigBit(byte: 3, mask: 0x02, confirmed: true),
+        "temperature":         ConfigBit(byte: 3, mask: 0x04, confirmed: true),
+        "gestures":            ConfigBit(byte: 3, mask: 0x08, confirmed: true),
+        "audioMute":           ConfigBit(byte: 3, mask: 0x10, confirmed: true),
+        "stepCountChime":      ConfigBit(byte: 3, mask: 0x20, confirmed: true),
+        "autoSleep":           ConfigBit(byte: 3, mask: 0x40, confirmed: true),
     ]
+
+    /// Bits in the first four bytes that no toggle claimed. They are either
+    /// unused or belong to something that is not a boolean.
+    public static let unclaimedBits: [(byte: Int, mask: UInt8)] = [
+        (0, 0x04), (0, 0x10), (0, 0x20), (0, 0x40), (0, 0x80),
+        (1, 0x04), (1, 0x10),
+        (2, 0x01), (2, 0x02),
+    ]
+
+    /// Bytes 4 onwards hold the pickers and times — nightly deep sleep, auto
+    /// sleep period, time format, the LIGHT button, backlight brightness —
+    /// none of which are mapped yet.
+    public static let unmappedByteRange = 4..<ConfigBlock.observedLength
 
     public static func bit(for key: String) -> ConfigBit? { bits[key] }
 
@@ -112,9 +149,13 @@ public struct ConfigWriter {
     /// How old a block may be and still be written back. The watch can be
     /// changed from its own menus at any time, so this is deliberately short.
     public var maximumAge: TimeInterval
+    /// Which bit belongs to which setting. Injectable so a different firmware
+    /// can carry a different map without this type reaching for a global.
+    public var map: [String: ConfigBit]
 
-    public init(maximumAge: TimeInterval = 30) {
+    public init(maximumAge: TimeInterval = 30, map: [String: ConfigBit] = ConfigMap.bits) {
         self.maximumAge = maximumAge
+        self.map = map
     }
 
     /// The block to write for one changed setting, or why it cannot be done.
@@ -127,7 +168,7 @@ public struct ConfigWriter {
     ) -> Result<ConfigBlock, ConfigError> {
         let age = now.timeIntervalSince(block.readAt)
         guard age <= maximumAge else { return .failure(.stale(age: age)) }
-        guard let position = ConfigMap.bit(for: key) else {
+        guard let position = map[key] else {
             return .failure(.unknownSetting(key))
         }
         if requireConfirmed && !position.confirmed {

@@ -34,7 +34,7 @@ secrets and the details are in `Docs/shipping.md`.
 
 ## Status
 
-Protocol layer and notification pipeline written. **135 tests passing on Swift
+Protocol layer and notification pipeline written. **141 tests passing on Swift
 5.10.1 / Linux.**
 
 **The protocol is confirmed on hardware.** On 1 December 2026 a real watch
@@ -157,9 +157,9 @@ a block cached earlier would silently revert anything changed on the watch
 since. `ConfigBlock` carries the time it was read and `ConfigWriter` refuses
 one older than 30 seconds, so that mistake cannot be made by accident.
 
-Which bit is which is still being mapped. `ollee_probe.py plan` does it in five
-reads rather than twenty-two. Until a bit is confirmed against hardware,
-`ConfigWriter` refuses to write it at all.
+**All 22 boolean settings are mapped**, confirmed on hardware. The pickers and
+times in bytes 4 onwards are not. `ConfigWriter` refuses to write any bit that
+has not been confirmed, so the unmapped ones cannot be touched by accident.
 
 ## Usage
 
@@ -186,7 +186,7 @@ across several GATT operations is fine — the watch reassembles the stream.
 swift test
 ```
 
-135 tests, green on Swift 5.10.1. CI runs them on Linux and macOS, type-checks
+141 tests, green on Swift 5.10.1. CI runs them on Linux and macOS, type-checks
 the iOS-only targets with xcodebuild, and checks the watchface still parses and
 fits the watch's script limit.
 

@@ -94,18 +94,31 @@ final class ConfigWriterTests: XCTestCase {
         XCTAssertEqual(updated.bytes[3], 0x10)
     }
 
-    /// Nothing unmapped can be written by accident.
+    /// The pickers and times are not in the map, so they cannot be written.
     func testAnUnmappedSettingIsRefused() {
-        let result = ConfigWriter().block(changing: "backlightTilt", to: true,
+        let result = ConfigWriter().block(changing: "timeFormat", to: true,
                                           in: block(), now: now)
-        XCTAssertEqual(result, .failure(.unknownSetting("backlightTilt")))
+        XCTAssertEqual(result, .failure(.unknownSetting("timeFormat")))
     }
 
-    /// And nothing merely guessed at can be written either.
+    /// Nothing merely guessed at can be written either.
     func testAnUnconfirmedMappingIsRefusedByDefault() {
-        let result = ConfigWriter().block(changing: "audioMute", to: true,
-                                          in: block(), now: now)
-        XCTAssertEqual(result, .failure(.notConfirmed("audioMute")))
+        let writer = ConfigWriter(map: ["guess": ConfigBit(byte: 0, mask: 0x01)])
+        let result = writer.block(changing: "guess", to: true, in: block(), now: now)
+        XCTAssertEqual(result, .failure(.notConfirmed("guess")))
+
+        let forced = writer.block(changing: "guess", to: true, in: block(),
+                                  now: now, requireConfirmed: false)
+        guard case .success = forced else {
+            return XCTFail("an unconfirmed bit should still be writable on request")
+        }
+    }
+
+    /// A map from older firmware could point past the end of this block.
+    func testAMappingPastTheEndOfTheBlockIsRefused() {
+        let writer = ConfigWriter(map: ["far": ConfigBit(byte: 40, mask: 0x01, confirmed: true)])
+        let result = writer.block(changing: "far", to: true, in: block(), now: now)
+        XCTAssertEqual(result, .failure(.outOfRange(key: "far", byte: 40, blockLength: 17)))
     }
 
     func testVerifyComparesTheWholePayload() {
@@ -120,10 +133,57 @@ final class ConfigWriterTests: XCTestCase {
         }
     }
 
-    /// Until the rounds are run, nothing is writable. This test is the
-    /// reminder to update the map, and it will fail when that happens.
-    func testNothingIsConfirmedYet() {
-        XCTAssertEqual(ConfigMap.confirmedCount, 0)
-        XCTAssertTrue(ConfigMap.writableKeys.isEmpty)
+    /// All 22 toggles were mapped on hardware.
+    func testEveryToggleIsMapped() {
+        XCTAssertEqual(ConfigMap.confirmedCount, 22)
+        XCTAssertEqual(ConfigMap.writableKeys.count, 22)
+    }
+
+    /// A mapping key that is not a real setting would write a bit for nothing.
+    func testEveryMappedKeyIsARealSetting() {
+        for key in ConfigMap.bits.keys {
+            XCTAssertNotNil(DeviceSettings.setting(key: key),
+                            "\(key) is mapped but is not in DeviceSettings")
+        }
+    }
+
+    /// Every boolean setting the app offers should now be writable.
+    func testEveryBooleanSettingIsMapped() {
+        let booleans = DeviceSettings.all.filter {
+            if case .toggle = $0.kind { return true }
+            return false
+        }
+        for setting in booleans {
+            XCTAssertNotNil(ConfigMap.bit(for: setting.key),
+                            "\(setting.key) has no bit")
+        }
+        XCTAssertEqual(booleans.count, 22)
+    }
+
+    /// Two settings sharing a bit would mean one silently changes the other.
+    func testNoTwoSettingsShareABit() {
+        var seen = Set<String>()
+        for (key, bit) in ConfigMap.bits {
+            let spot = "\(bit.byte):\(bit.mask)"
+            XCTAssertFalse(seen.contains(spot), "\(key) collides at \(spot)")
+            seen.insert(spot)
+        }
+    }
+
+    func testMappedBitsStayInsideTheBlock() {
+        for (key, bit) in ConfigMap.bits {
+            XCTAssertLessThan(bit.byte, ConfigBlock.observedLength, "\(key)")
+        }
+    }
+
+    /// Audio mute is now writable, so the writer should accept it.
+    func testAConfirmedSettingCanBeWritten() {
+        let fresh = ConfigBlock(bytes: Array(repeating: 0, count: 17), readAt: now)
+        let result = ConfigWriter().block(changing: "audioMute", to: true,
+                                          in: fresh, now: now)
+        guard case let .success(updated) = result else {
+            return XCTFail("expected success, got \(result)")
+        }
+        XCTAssertEqual(updated.bytes[3], 0x10)
     }
 }

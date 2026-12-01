@@ -176,7 +176,7 @@ DEADBEEF02.02.0000.01.13DEADBEEF   00 00 0b 37   = 2871 mV
 
 The `DEADBEEF` either side is padding around the version string.
 
-**Settings `0x32`**, 17 bytes:
+**Settings `0x32`**, 17 bytes — now mapped, see below:
 
 ```
 00 36 fb 25 00 00 00 78 ff 00 ff 00 00 00 00 58 00
@@ -210,3 +210,62 @@ One setting per read is 22 handovers. `ollee_probe.py plan` cuts that to
 **five** by flipping a different group each round: each setting appears in a
 unique combination of rounds, so one bit signature identifies it. Record each
 round with `config --round N` and finish with `solve`.
+
+
+# The settings block, mapped
+
+Mapped on 1 December 2026 by flipping a different group of toggles in each of
+five rounds and matching each bit's signature. **All 22 booleans resolved**,
+and audio mute landed on byte 3 bit `0x10` — exactly where the research
+predicted from 15-byte firmware, which is a good sign for the rest of it.
+
+| Byte | Bit | Setting |
+| --- | --- | --- |
+| 0 | `0x01` | Night mode DND |
+| 0 | `0x02` | EL Bluetooth Safe Mode |
+| 0 | `0x08` | Screen saver |
+| 1 | `0x01` | Backlight tilt |
+| 1 | `0x02` | Bluetooth chime |
+| 1 | `0x08` | Step count accuracy mode |
+| 1 | `0x20` | Bluetooth triple tap |
+| 1 | `0x40` | Favorite glance |
+| 1 | `0x80` | Alarm flip snooze |
+| 2 | `0x04` | Heart rate tilt |
+| 2 | `0x08` | Animations |
+| 2 | `0x10` | Hold for home |
+| 2 | `0x20` | Bluetooth always on |
+| 2 | `0x40` | Events — Counter enable |
+| 2 | `0x80` | Events — Stopwatch enable |
+| 3 | `0x01` | Motion |
+| 3 | `0x02` | Face timeout disable |
+| 3 | `0x04` | Temperature |
+| 3 | `0x08` | Gestures |
+| 3 | `0x10` | Audio mute |
+| 3 | `0x20` | Step count chime |
+| 3 | `0x40` | Auto sleep |
+
+The grouping is tidy, which is reassuring: the booleans occupy the first four
+bytes and nothing crosses into byte 4.
+
+## Still unmapped
+
+Nine bits in the first four bytes that no toggle claimed — `0`:`0x04`, `0x10`,
+`0x20`, `0x40`, `0x80`; `1`:`0x04`, `0x10`; `2`:`0x01`, `0x02`. Some were set
+in the observed block, so they mean something.
+
+**Bytes 4 to 16** hold the non-booleans: nightly deep sleep time, auto sleep
+period, time format, the LIGHT button, backlight brightness, the power
+profile. The observed block had `0x78` at byte 7, `0xff` at 8 and 10, and
+`0x58` at byte 15. Those are the next thing to diff, one at a time, since they
+are not booleans and the grouped method does not apply.
+
+## Polarity is not yet proven
+
+The mapping says which bit, not which way round. Comparing the first read
+against the Device Settings screenshots, four disagreed: EL Bluetooth Safe
+Mode, Step count accuracy, Heart rate tilt and Gestures all read `0` where the
+screenshots showed them on.
+
+Two explanations, and they need telling apart before anything is written:
+either those screenshots were simply out of date, or some bits are stored
+inverted. One read with the app open beside it settles it.
