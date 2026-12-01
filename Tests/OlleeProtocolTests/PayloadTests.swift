@@ -45,4 +45,19 @@ final class PayloadTests: XCTestCase {
         XCTAssertEqual(Slot.allCases.map(\.label), ["Forge A", "Forge B", "Forge C", "Forge D"])
         XCTAssertEqual(Slot.c.rawValue, 2)
     }
+
+    /// Hardware answered error 5 for slot 3, so only three slots are real.
+    func testOnlyThreeSlotsExistOnHardware() {
+        XCTAssertEqual(Slot.installable, [.a, .b, .c])
+        XCTAssertFalse(Slot.d.existsOnHardware)
+        XCTAssertTrue(Slot.a.existsOnHardware)
+    }
+
+    /// 02 01 3D 00 00 00 05 — "slot 3's name" refused, out of range.
+    func testErrorReplyDecoding() {
+        let decoded = WatchError.parse(Data([0x3D, 0x00, 0x00, 0x00, 0x05]))
+        XCTAssertEqual(decoded?.target, 0x3D)
+        XCTAssertEqual(decoded?.code, WatchError.outOfRange)
+        XCTAssertNil(WatchError.parse(Data([0x3D])))
+    }
 }

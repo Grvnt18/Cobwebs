@@ -29,11 +29,35 @@ public enum Target {
     public static let chunk: UInt8      = 0x41
 }
 
-/// The watch's four Forge slots.
+/// The watch's Forge slots.
+///
+/// The reference implementation names four, but on firmware 02.02.0000.01.13
+/// slot 3 answers with error 5. Only A, B and C exist; `d` is kept so the
+/// numbering matches the protocol, and `installable` is what the UI offers.
 public enum Slot: UInt8, CaseIterable {
     case a = 0, b = 1, c = 2, d = 3
 
     public var label: String { "Forge \(String(describing: self).uppercased())" }
+
+    /// Slots confirmed to exist on hardware.
+    public static let installable: [Slot] = [.a, .b, .c]
+
+    public var existsOnHardware: Bool { self != .d }
+}
+
+/// The watch answers an unsupported request on target 0x01 rather than
+/// staying silent, with the offending target and a code.
+public enum WatchError {
+    public static let replyTarget: UInt8 = 0x01
+    /// Known code. 5 means the request was out of range.
+    public static let outOfRange: UInt8 = 5
+
+    /// Decode an error reply payload into the target it refers to and its code.
+    public static func parse(_ payload: Data) -> (target: UInt8, code: UInt8)? {
+        guard payload.count >= 2 else { return nil }
+        let bytes = [UInt8](payload)
+        return (bytes[0], bytes[bytes.count - 1])
+    }
 }
 
 public enum FaceLimits {

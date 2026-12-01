@@ -34,9 +34,16 @@ secrets and the details are in `Docs/shipping.md`.
 
 ## Status
 
-Protocol layer and notification pipeline written. **120 tests passing on Swift
-5.10.1 / Linux.** The CoreBluetooth layer is not yet compiled and nothing has
-touched a real watch — see Caveats.
+Protocol layer and notification pipeline written. **122 tests passing on Swift
+5.10.1 / Linux.**
+
+**The protocol is confirmed on hardware.** On 1 December 2026 a real watch
+answered the probe and all six stock commands: framing, CRC and the reply
+convention all work. Three Forge slots exist, not four. See the hardware
+section of `Docs/stock-protocol.md`.
+
+Still unverified: the CoreBluetooth layer has never been compiled, and no
+install or notification has been written to the watch yet.
 
 Two independent channels:
 
@@ -176,7 +183,7 @@ across several GATT operations is fine — the watch reassembles the stream.
 swift test
 ```
 
-120 tests, green on Swift 5.10.1. CI runs them on Linux and macOS, type-checks
+122 tests, green on Swift 5.10.1. CI runs them on Linux and macOS, type-checks
 the iOS-only targets with xcodebuild, and checks the watchface still parses and
 fits the watch's script limit.
 

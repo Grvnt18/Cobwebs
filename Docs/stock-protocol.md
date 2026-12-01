@@ -114,3 +114,94 @@ Their recorder stores 16-byte records at a 30-second cadence — elapsed seconds
 observation count, quality flags, mean and peak successive-axis difference in
 mg, and mean X/Y/Z — which is a sound format to copy if the signal ever
 becomes available.
+
+---
+
+# Confirmed on hardware, 1 December 2026
+
+First run against a real watch: **`00:80:E1:27:C2:8B`, "Ollee Watch"**. The OUI
+`00:80:E1` is STMicroelectronics, which fits the ST accelerometer and the STM32
+flash layout in the research.
+
+**All six stock commands answered.** The framing, CRC and reply convention are
+confirmed on hardware — everything Cobwebs was built on top of is real.
+
+## Where this firmware differs from the research
+
+The research snapshot was HW 01.05.00 / FW 00.01.10. This watch reports
+`02.02.0000.01.13`, and several structures have grown:
+
+| | Research | This watch |
+| --- | --- | --- |
+| Settings block | 15 bytes | **17 bytes** |
+| Face list | 18 records, 108 bytes | **21 records, 126 bytes** |
+| Face IDs | 4–21 | **4–24** |
+| Dispatcher | stops at `0x3C` | **`0x39`–`0x41` answer**, so it was extended for Forge |
+
+So the face-ID labels taken from the research (Clock 4, Weather 20, Sunrise 21)
+should be treated as unconfirmed on this firmware: three faces were added and
+the numbering may have moved.
+
+## The error reply
+
+An unsupported request is answered on **target `0x01`**, not by silence:
+
+```
+request  02 3D 03          read slot 3's name
+reply    02 01 3D 00 00 00 05
+```
+
+The payload carries the offending target and an error code. **Code 5** appears
+to mean out of range. Worth knowing: a timeout means the watch never heard you,
+while a `0x01` reply means it heard you and declined.
+
+## There are three Forge slots, not four
+
+A, B and C answer. **Slot 3 returns error 5**, so Forge D does not exist here
+even though the reference app's code names four. That matches its UI, which
+shows three.
+
+Slot names come back as 20 bytes padded with spaces on the right. The name tag
+from `0x2E` is padded on the **left** — `"  Eris"` — so the two fields align
+differently.
+
+## Observed payloads
+
+**Version `0x2A`**, 36 bytes: a 32-byte identification string then battery
+millivolts, big-endian.
+
+```
+DEADBEEF02.02.0000.01.13DEADBEEF   00 00 0b 37   = 2871 mV
+```
+
+The `DEADBEEF` either side is padding around the version string.
+
+**Settings `0x32`**, 17 bytes:
+
+```
+00 36 fb 25 00 00 00 78 ff 00 ff 00 00 00 00 58 00
+```
+
+Byte 3 was `0x25`, with the audio-mute bit `0x10` clear, which matched the
+watch. With the block two bytes longer than the research's, treat every other
+offset as unmapped until a diff proves it.
+
+**Alarms `0x2B`**, 33 bytes — the research said 32.
+
+**Time `0x24`**, 8 bytes little-endian: local-equivalent epoch, then signed
+offset in seconds.
+
+**Probe `0x39`** answers `00 2d`, meaning not yet known.
+
+## Mapping the settings without a packet capture
+
+The `config` subcommand makes this a Steam Deck job:
+
+```
+ollee_probe.py config <ADDRESS> --save before
+# change ONE setting in the Ollee app, then quit it
+ollee_probe.py config <ADDRESS> --diff before
+```
+
+It prints which bytes moved and which bits within them. Repeat per setting and
+the 17 bytes map themselves. PacketLogger is no longer needed for this.

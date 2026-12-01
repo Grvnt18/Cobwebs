@@ -21,6 +21,7 @@ Needs bleak:  python3 -m venv venv && ./venv/bin/pip install bleak
 
 import argparse
 import asyncio
+import os
 import sys
 
 
@@ -59,6 +60,9 @@ T_NAME_READ = 0x2E   # -> 0x4E, six bytes space padded
 T_CONFIG    = 0x32   # -> 0x52, the 15-byte settings block
 T_FACES     = 0x37   # -> 0x57, 108 bytes, 18 records of six
 T_TIME      = 0x24   # -> 0x44, 8 bytes LE: epoch seconds, signed offset
+T_ERROR     = 0x01   # the watch's error reply: [target, 00 00 00, code]
+
+ERROR_CODES = {5: "out of range or unsupported"}
 
 # Never send these. 0x20 has a branch that loops forever; 0x21 enters the
 # firmware updater and resets the watch; the rest overwrite state wholesale.
@@ -153,6 +157,14 @@ class Link:
     async def start(self):
         await self.client.start_notify(NUS_TX, self._on_notify)
         try:
+            # bleak reports the 23-byte default until the MTU is acquired, so
+            # ask first or every write looks capped at 20 bytes.
+            acquire = getattr(self.client, "_acquire_mtu", None)
+            if acquire is not None and self.client.mtu_size <= 23:
+                try:
+                    await acquire()
+                except Exception:
+                    pass
             self.write_limit = max(20, self.client.mtu_size - 3)
         except Exception:
             pass
@@ -173,6 +185,12 @@ class Link:
         try:
             while True:
                 got_target, got_payload = await asyncio.wait_for(self.frames.get(), timeout)
+                if got_target == T_ERROR and got_payload:
+                    bad = got_payload[0]
+                    code = got_payload[-1] if len(got_payload) > 1 else None
+                    meaning = ERROR_CODES.get(code, "unknown code")
+                    print(f"  <- ERROR for 0x{bad:02X}: code {code} ({meaning})")
+                    return None
                 if got_target == want:
                     print(f"  <- 0x{got_target:02X} ok  payload {hx(got_payload) or '(empty)'}"
                           f"  {printable(got_payload)!r}" if got_payload else
@@ -275,8 +293,18 @@ async def cmd_gatt(args):
             print()
 
         try:
-            print(f"ATT MTU: {client.mtu_size} "
-                  f"(so {client.mtu_size - 3} bytes usable per write)\n")
+            acquire = getattr(client, "_acquire_mtu", None)
+            if acquire is not None and client.mtu_size <= 23:
+                try:
+                    await acquire()
+                except Exception:
+                    pass
+            mtu = client.mtu_size
+            print(f"ATT MTU: {mtu} (so {mtu - 3} bytes usable per write)")
+            if mtu <= 23:
+                print("  That is the BLE default, never negotiated. iOS normally "
+                      "negotiates far higher, so do not treat 20 as the watch's limit.")
+            print()
         except Exception:
             print("ATT MTU: not reported by this backend\n")
 
@@ -389,9 +417,9 @@ async def cmd_install(args):
     chunks = (len(data) + CHUNK_BYTES - 1) // CHUNK_BYTES
     print(f"Installing {name!r} to Forge {SLOTS[slot]} as {chunks} chunks\n")
 
-    if slot >= 2 and not args.force:
-        sys.exit(f"Slot {SLOTS[slot]} is beyond what the reference implementation "
-                 "writes (it only permits A and B). Pass --force if you mean it.")
+    if slot >= 3 and not args.force:
+        sys.exit("Forge D does not exist on this firmware: slot 3 answers with "
+                 "error 5. Use A, B or C.")
 
     BleakClient, _ = _bleak()
     print(f"Connecting to {args.address} ...")
@@ -633,7 +661,8 @@ def decode_time(payload):
     epoch = int.from_bytes(payload[0:4], "little")
     offset = int.from_bytes(payload[4:8], "little", signed=True)
     import datetime
-    when = datetime.datetime.utcfromtimestamp(epoch).strftime("%Y-%m-%d %H:%M:%S")
+    when = datetime.datetime.fromtimestamp(
+        epoch, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     return [f"watch clock {when} (local-equivalent epoch {epoch})",
             f"stored offset {offset} s ({offset / 3600:+.2f} h)"]
 
@@ -705,6 +734,63 @@ async def cmd_stock(args):
         if answered == 0:
             print("None answered. Either the framing differs on this firmware, "
                   "or something else holds the link.")
+
+
+async def cmd_config(args):
+    """Read the settings block, and diff it against a saved copy.
+
+    This is how the settings get mapped without a packet capture: read, change
+    one thing in the Ollee app, read again, and see which bits moved.
+    """
+    BleakClient, _ = _bleak()
+    store = os.path.expanduser("~/.ollee-config")
+    os.makedirs(store, exist_ok=True)
+
+    print(f"Connecting to {args.address} ...")
+    async with BleakClient(args.address, timeout=30.0) as client:
+        link = Link(client, verbose=False)
+        await link.start()
+        payload = await link.request(T_CONFIG, b"", 5.0)
+
+    if payload is None:
+        sys.exit("The watch did not answer 0x32.")
+
+    print(f"\n{len(payload)} bytes: {hx(payload)}")
+    for line in decode_config(payload)[1:]:
+        print(f"  {line}")
+
+    if args.save:
+        path = os.path.join(store, args.save + ".bin")
+        with open(path, "wb") as handle:
+            handle.write(payload)
+        print(f"\nSaved as {args.save!r}.")
+        print("Now change ONE setting in the Ollee app, quit it, and run:")
+        print(f"  ollee_probe.py config {args.address} --diff {args.save}")
+        return
+
+    if args.diff:
+        path = os.path.join(store, args.diff + ".bin")
+        if not os.path.exists(path):
+            sys.exit(f"No saved block called {args.diff!r}. Save one first with --save.")
+        with open(path, "rb") as handle:
+            before = handle.read()
+        if len(before) != len(payload):
+            print(f"\nLength changed: {len(before)} -> {len(payload)} bytes.")
+        print(f"\nbefore: {hx(before)}")
+        print(f"after : {hx(payload)}")
+        changed = [i for i in range(min(len(before), len(payload)))
+                   if before[i] != payload[i]]
+        if not changed:
+            print("\nNothing changed. Either the setting lives elsewhere, or the "
+                  "app had not written it yet when you read again.")
+            return
+        print(f"\n{len(changed)} byte(s) changed:")
+        for i in changed:
+            diff = before[i] ^ payload[i]
+            bits = [f"0x{1 << b:02x}" for b in range(8) if diff >> b & 1]
+            print(f"  byte {i:>2}: 0x{before[i]:02x} -> 0x{payload[i]:02x}   "
+                  f"bit(s) {', '.join(bits)}")
+        print("\nWrite that down against the setting you changed, and repeat.")
 
 
 async def cmd_raw(args):
@@ -827,6 +913,12 @@ def main():
     p = sub.add_parser("stock", help="read version, battery, clock, name tag, settings, faces, alarms (read-only)")
     p.add_argument("address")
     p.set_defaults(run=cmd_stock)
+
+    p = sub.add_parser("config", help="read the settings block, and diff it (read-only)")
+    p.add_argument("address")
+    p.add_argument("--save", metavar="NAME", help="save this block under a name")
+    p.add_argument("--diff", metavar="NAME", help="compare against a saved block")
+    p.set_defaults(run=cmd_config)
 
     p = sub.add_parser("raw", help="send an arbitrary target and payload (writes)")
     p.add_argument("address")
