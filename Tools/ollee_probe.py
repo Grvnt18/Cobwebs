@@ -736,6 +736,103 @@ async def cmd_stock(args):
                   "or something else holds the link.")
 
 
+# The boolean settings, in the order the Ollee app shows them. Only toggles:
+# the pickers and times change by hand afterwards, and there are few of them.
+TOGGLES = [
+    "Motion", "Auto sleep", "Bluetooth always on", "Backlight tilt",
+    "Night mode DND", "Screen saver", "Animations", "Hold for home",
+    "Face timeout disable", "Alarm flip snooze", "Bluetooth triple tap",
+    "Favorite glance", "Temperature", "Gestures", "Step count accuracy mode",
+    "Heart rate tilt", "EL Bluetooth Safe Mode", "Audio mute",
+    "Step count chime", "Bluetooth chime", "Events - Counter enable",
+    "Events - Stopwatch enable",
+]
+
+
+def _rounds_needed(count):
+    bits = 1
+    while (1 << bits) - 1 < count:
+        bits += 1
+    return bits
+
+
+def plan_rounds():
+    """Give each setting a unique on/off signature across a few rounds.
+
+    Flipping one setting per read takes 22 handovers. Flipping a different
+    subset each round identifies all of them in five, because each setting
+    appears in a unique combination of rounds.
+    """
+    rounds = _rounds_needed(len(TOGGLES))
+    return rounds, [
+        [name for index, name in enumerate(TOGGLES) if (index + 1) >> r & 1]
+        for r in range(rounds)
+    ]
+
+
+def _state_path(name):
+    return os.path.join(os.path.expanduser("~/.ollee-config"), name)
+
+
+def cmd_plan(args):
+    rounds, groups = plan_rounds()
+    print(f"{len(TOGGLES)} toggles, identified in {rounds} rounds instead of "
+          f"{len(TOGGLES)}.\n")
+    print("Each round: flip EVERY setting listed, leave the rest alone, quit the")
+    print("Ollee app, then read the block again. Do not flip anything back.\n")
+    print("  ollee_probe.py config <ADDRESS> --save round0\n")
+    for index, group in enumerate(groups):
+        print(f"--- Round {index + 1} of {rounds} ---")
+        for name in group:
+            print(f"    flip  {name}")
+        print(f"  then: ollee_probe.py config <ADDRESS> --round {index + 1}\n")
+    print("Finally:  ollee_probe.py config --solve")
+    print("\nThe pickers and times — power profile, nightly deep sleep, auto")
+    print("sleep period, time format, LIGHT button, backlight brightness — are")
+    print("not booleans, so change those one at a time with --save/--diff.")
+
+
+def cmd_solve(args):
+    import json
+    path = _state_path("rounds.json")
+    if not os.path.exists(path):
+        sys.exit("No rounds recorded yet. Run 'config --plan' and work through it.")
+    with open(path) as handle:
+        recorded = json.load(handle)
+
+    rounds, _ = plan_rounds()
+    done = sorted(int(k) for k in recorded)
+    print(f"Recorded rounds: {done} (of {rounds})\n")
+
+    # Each changed bit gets the signature of the rounds it moved in.
+    signatures = {}
+    for key, changes in recorded.items():
+        for entry in changes:
+            spot = (entry["byte"], entry["bit"])
+            signatures.setdefault(spot, 0)
+            signatures[spot] |= 1 << (int(key) - 1)
+
+    by_signature = {}
+    for index, name in enumerate(TOGGLES):
+        by_signature[index + 1] = name
+
+    print(f"{'BYTE':>4} {'BIT':>5}  {'SIGNATURE':>9}  SETTING")
+    print("-" * 56)
+    for (byte, bit), signature in sorted(signatures.items()):
+        name = by_signature.get(signature)
+        label = name if name else f"unclaimed (signature {signature})"
+        print(f"{byte:>4} {'0x%02x' % (1 << bit):>5}  {signature:>9}  {label}")
+
+    missing = [n for i, n in enumerate(TOGGLES)
+               if (i + 1) not in signatures.values()]
+    if len(done) < rounds:
+        print(f"\n{rounds - len(done)} round(s) still to go.")
+    elif missing:
+        print(f"\nNo bit moved for: {', '.join(missing)}")
+        print("Those may live outside this block, or the app may not have "
+              "written them before the next read.")
+
+
 async def cmd_config(args):
     """Read the settings block, and diff it against a saved copy.
 
@@ -761,11 +858,41 @@ async def cmd_config(args):
 
     if args.save:
         path = os.path.join(store, args.save + ".bin")
-        with open(path, "wb") as handle:
-            handle.write(payload)
+        for target in (path, os.path.join(store, "last.bin")):
+            with open(target, "wb") as handle:
+                handle.write(payload)
         print(f"\nSaved as {args.save!r}.")
         print("Now change ONE setting in the Ollee app, quit it, and run:")
         print(f"  ollee_probe.py config {args.address} --diff {args.save}")
+        return
+
+    if args.round:
+        import json
+        previous = os.path.join(store, "last.bin")
+        if not os.path.exists(previous):
+            sys.exit("No previous read. Start with --save round0.")
+        with open(previous, "rb") as handle:
+            before = handle.read()
+        changes = []
+        for i in range(min(len(before), len(payload))):
+            diff = before[i] ^ payload[i]
+            for bit in range(8):
+                if diff >> bit & 1:
+                    changes.append({"byte": i, "bit": bit})
+        state = os.path.join(store, "rounds.json")
+        recorded = {}
+        if os.path.exists(state):
+            with open(state) as handle:
+                recorded = json.load(handle)
+        recorded[str(args.round)] = changes
+        with open(state, "w") as handle:
+            json.dump(recorded, handle, indent=2)
+        with open(previous, "wb") as handle:
+            handle.write(payload)
+        print(f"\nRound {args.round}: {len(changes)} bit(s) moved.")
+        for entry in changes:
+            print(f"  byte {entry['byte']:>2} bit 0x{1 << entry['bit']:02x}")
+        print("\nNext round, or: ollee_probe.py config --solve")
         return
 
     if args.diff:
@@ -918,7 +1045,15 @@ def main():
     p.add_argument("address")
     p.add_argument("--save", metavar="NAME", help="save this block under a name")
     p.add_argument("--diff", metavar="NAME", help="compare against a saved block")
+    p.add_argument("--round", type=int, metavar="N",
+                   help="record round N of the grouped plan")
     p.set_defaults(run=cmd_config)
+
+    p = sub.add_parser("plan", help="the fast way to map the settings block")
+    p.set_defaults(run=cmd_plan, sync=True)
+
+    p = sub.add_parser("solve", help="turn the recorded rounds into a bit map")
+    p.set_defaults(run=cmd_solve, sync=True)
 
     p = sub.add_parser("raw", help="send an arbitrary target and payload (writes)")
     p.add_argument("address")
@@ -970,6 +1105,9 @@ def main():
     args = parser.parse_args()
     check_address(args)
     try:
+        if getattr(args, "sync", False):
+            args.run(args)
+            return
         asyncio.run(args.run(args))
     except KeyboardInterrupt:
         print("\nInterrupted.")

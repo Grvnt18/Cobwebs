@@ -79,6 +79,30 @@ alarm data. Read-only, and the most informative single command in the tool —
 the face list alone answers what faces the watch has, which are enabled and in
 what order. See `Docs/stock-protocol.md`.
 
+### Mapping the settings block
+
+Flipping one setting per read is 22 handovers. Flipping a different group each
+round identifies them all in five, because each setting appears in a unique
+combination of rounds:
+
+```
+./venv/bin/python ollee_probe.py plan
+```
+
+It prints exactly which settings to flip in each round. Then, per round: flip
+those, quit the Ollee app, and record it:
+
+```
+./venv/bin/python ollee_probe.py config <ADDRESS> --round 1
+```
+
+```
+./venv/bin/python ollee_probe.py solve
+```
+
+`solve` matches each moved bit to the setting whose round signature matches.
+Pickers and times are not booleans, so do those few with `--save` / `--diff`.
+
 ```
 ./venv/bin/python ollee_probe.py install AA:BB:CC:DD:EE:FF Faces/CoinFlip.js --slot B --name Coin
 ```

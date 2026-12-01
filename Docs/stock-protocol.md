@@ -203,5 +203,10 @@ ollee_probe.py config <ADDRESS> --save before
 ollee_probe.py config <ADDRESS> --diff before
 ```
 
-It prints which bytes moved and which bits within them. Repeat per setting and
-the 17 bytes map themselves. PacketLogger is no longer needed for this.
+It prints which bytes moved and which bits within them. PacketLogger is no
+longer needed for this.
+
+One setting per read is 22 handovers. `ollee_probe.py plan` cuts that to
+**five** by flipping a different group each round: each setting appears in a
+unique combination of rounds, so one bit signature identifies it. Record each
+round with `config --round N` and finish with `solve`.
