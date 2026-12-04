@@ -231,8 +231,12 @@ def _alarm_label(offset):
         return "main alarm snooze"
     if offset == 7:
         return "main alarm period"
-    if 8 <= offset <= 11:
-        return "unknown (main alarm chime?)"
+    if offset == 8:
+        return "unknown: main Alarm Chime? (01 = Classic?)"
+    if offset in (9, 10):
+        return "unknown: hourly chime start/end hour?"
+    if offset == 11:
+        return "unknown: hourly chime on/off?"
     if 12 <= offset < 32:
         slot, field = divmod(offset - 12, 4)
         return f"daily {slot + 1} " + ("hour", "minute", "enabled", "chime")[field]
@@ -311,11 +315,13 @@ def melody_hits(shot, marker=b"cobwebs"):
 
 
 CHIME_ROUNDS = [
-    "Custom Alarm Chime: paste cobwebs:d=4,o=5,b=120:c,e,g,c6 and press Send",
-    "Custom Alarm Chime: change only the instrument (not Pluck)",
-    "Main alarm: pick a different ring from the list",
-    "Daily alarm 1: pick a different ring from the list",
-    "Any other ring or chime picker the app has (hourly chime, timer, ...)",
+    "Alarms > Alarm > Alarm Chime: Classic -> Westminster",
+    "Alarms > Alarm > Hourly Chime: switch ON",
+    "Hourly Chime dial: drag the START handle to 6 AM",
+    "Hourly Chime dial: drag the END handle to 6 PM",
+    "Alarm Chime ... menu: custom chime cobwebs:d=4,o=5,b=120:c,e,g,c6, Send",
+    "Custom chime: change only the instrument (not Pluck)",
+    "Alarms > Daily Alarm 1: pick a different ring",
 ]
 
 
