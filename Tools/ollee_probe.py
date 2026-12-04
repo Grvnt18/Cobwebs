@@ -924,7 +924,7 @@ KNOWN_TARGETS = {
     0x2C: "unknown read", 0x2D: "action, no payload",
     0x30: "read activity settings", 0x31: "write activity settings",
     0x34: "write time display", 0x35: "read time display",
-    0x3B: "write custom chime", 0x3C: "read custom chime",
+    0x3B: "write databank", 0x3C: "read databank",
     0x22: "needs payload", 0x29: "needs payload — may clear history",
     0x42: "needs payload", 0x43: "needs payload",
     0x26: "answers as 0x23",
@@ -1162,7 +1162,26 @@ T_HISTORY = 0x28
 T_ACTION = 0x2D
 T_ACTIVITY_READ = 0x30
 T_ACTIVITY_WRITE = 0x31
-T_CHIME_READ = 0x3C
+# Not a chime: the databank. 10 entries x 22 bytes — a type byte (0 is the
+# app's "note"), then up to 20 characters, then padding.
+T_DATABANK_READ = 0x3C
+T_DATABANK_WRITE = 0x3B
+DATABANK_COUNT = 10
+DATABANK_ENTRY = 22
+
+
+def databank_entries(payload):
+    out = []
+    for i in range(len(payload) // DATABANK_ENTRY):
+        entry = payload[i * DATABANK_ENTRY:(i + 1) * DATABANK_ENTRY]
+        text = entry[1:].split(b"\x00")[0].decode("ascii", "replace")
+        out.append((entry[0], text))
+    return out
+
+
+def databank_entry_bytes(kind, text):
+    body = text.encode("ascii", "replace")[:20]
+    return bytes([kind]) + body + bytes(DATABANK_ENTRY - 1 - len(body))
 
 
 def _when(epoch):
@@ -1225,30 +1244,83 @@ async def cmd_history(args):
                   f"max {max(values)}")
 
 
-async def cmd_chime(args):
-    """Read the stored custom chime, page by page."""
+async def cmd_databank(args):
+    """Read the ten databank entries faces see through Ollee.databank()."""
     BleakClient, _ = _bleak()
     async with BleakClient(args.address, timeout=30.0) as client:
         link = Link(client, verbose=False)
         await link.start()
-        pages = []
-        first = await link.request(T_CHIME_READ, b"", 5.0)
-        if first is None:
-            sys.exit("0x3C did not answer.")
-        pages.append(first)
-        for page in range(1, 10):
-            reply = await link.request(T_CHIME_READ, bytes([page]), 5.0)
-            if reply is None or reply == first:
+        raw = await link.request(T_DATABANK_READ, b"", 5.0)
+    if raw is None:
+        sys.exit("0x3C did not answer.")
+    print(f"{len(raw)} bytes, read as {len(raw) // DATABANK_ENTRY} entries of "
+          f"{DATABANK_ENTRY}\n")
+    for number, (kind, text) in enumerate(databank_entries(raw), 1):
+        print(f"  {number:>2}  type {kind}  {text!r}" if text else f"  {number:>2}  empty")
+
+
+async def _read_databank(link):
+    raw = await link.request(T_DATABANK_READ, b"", 5.0)
+    return bytes(raw) if raw is not None else None
+
+
+async def cmd_databank_test(args):
+    """Write entry 10, let you look at the watch, then put it back.
+
+    The write format is a guess by analogy with the settings block: 0x3C reads
+    the whole bank, so 0x3B probably writes the whole bank. If the watch
+    refuses that, a single-entry form is tried instead.
+    """
+    BleakClient, _ = _bleak()
+    async with BleakClient(args.address, timeout=30.0) as client:
+        link = Link(client, verbose=False)
+        await link.start()
+        original = await _read_databank(link)
+        if original is None or len(original) != DATABANK_COUNT * DATABANK_ENTRY:
+            sys.exit("Could not read a 220-byte databank, so nothing is written.")
+        if databank_entries(original)[9][1]:
+            sys.exit("Entry 10 is in use. Empty it in the app first, so nothing "
+                     "of yours is overwritten.")
+
+        entry = databank_entry_bytes(0, args.text)
+        whole = original[:9 * DATABANK_ENTRY] + entry
+        forms = [("whole bank, 220 bytes", whole, lambda e: original[:9 * DATABANK_ENTRY] + e),
+                 ("one entry, index then 22 bytes", bytes([9]) + entry,
+                  lambda e: bytes([9]) + e)]
+
+        used = None
+        for label, payload, rebuild in forms:
+            print(f"\nTrying {label} ...")
+            reply = await link.request(T_DATABANK_WRITE, payload, 6.0)
+            got = None
+            for _ in range(5):
+                await asyncio.sleep(1.0)
+                got = await _read_databank(link)
+                if got is not None and databank_entries(got)[9][1] == args.text:
+                    break
+            now = databank_entries(got)[9][1] if got else None
+            print(f"  ack {'yes' if reply is not None else 'no'}; entry 10 now reads {now!r}")
+            if now == args.text:
+                used = (label, rebuild)
                 break
-            pages.append(reply)
-        for number, page in enumerate(pages):
-            used = page.rstrip(b"\x00")
-            print(f"page {number}: {len(page)}B, {len(used)} in use")
-            print(f"  hex  {hx(used)}")
-            print(f"  text {printable(used)!r}")
-        if len(pages) == 1:
-            print("\nOnly one page answered; a page number in the payload is "
-                  "either not how this command works or there is no more.")
+        if used is None:
+            print("\nNeither form wrote the entry. 0x3B is not a plain databank "
+                  "write, or wants a different layout.")
+            return
+
+        print(f"\n0x3B writes the databank ({used[0]}).")
+        if not args.yes:
+            _ask(f"Open the Databank face on the watch: entry 10 should read "
+                 f"{args.text!r}. Press Enter to put it back:")
+        restore = used[1](original[9 * DATABANK_ENTRY:])
+        await link.request(T_DATABANK_WRITE, restore, 6.0)
+        for _ in range(5):
+            await asyncio.sleep(1.0)
+            got = await _read_databank(link)
+            if got == original:
+                print("Restored: the databank is exactly as it was.")
+                return
+        print("Restore did not read back cleanly. Check entry 10 in the app.")
 
 
 async def _activity(link):
@@ -1565,17 +1637,16 @@ async def cmd_session2(args):
         answers.append(("0x2D made the watch beep",
                         _ask("Did the watch just beep or do anything? Describe, or "
                              "Enter for no:") or "no"))
-        await _stage("8. Custom chime pages", lambda: cmd_chime(ns()), results)
+        await _stage("8. Databank", lambda: cmd_databank(ns()), results)
+        if _ask("Test writing the databank? Writes entry 10, which you then check "
+                "on the watch, then puts it back. [Y/n]") != "n":
+            await _stage("8b. Databank write and restore",
+                         lambda: cmd_databank_test(ns(text="COBWEBS", yes=False)),
+                         results)
+            answers.append(("Databank entry 10 showed COBWEBS",
+                            _ask("Did the watch show COBWEBS as entry 10? [y/n]")))
         await _stage("9. Advertising interval",
                      lambda: cmd_adinterval(ns(seconds=60.0)), results)
-
-        if _ask("Optional, needs the phone: set a custom chime in the Ollee app and "
-                "re-read it here? [y/N]") == "y":
-            _ask("On the phone: Bluetooth on, open Ollee, Alarms > Alarm Chime > "
-                 "custom, paste  Test:d=4,o=5,b=120:c6,8p,8e6,g,2a  and send it. "
-                 "Then quit the app, phone Bluetooth off, and press Enter.")
-            await _stage("10. Custom chime after setting a known one",
-                         lambda: cmd_chime(ns()), results)
 
         print("\n" + "=" * 60)
         print("SUMMARY")
@@ -1745,9 +1816,15 @@ def main():
     p.add_argument("--verbose", action="store_true")
     p.set_defaults(run=cmd_history)
 
-    p = sub.add_parser("chime", help="read the stored custom chime (read-only)")
+    p = sub.add_parser("databank", help="read the ten databank entries (read-only)")
     p.add_argument("address")
-    p.set_defaults(run=cmd_chime)
+    p.set_defaults(run=cmd_databank)
+
+    p = sub.add_parser("databank-test", help="write entry 10, check it, put it back")
+    p.add_argument("address")
+    p.add_argument("--text", default="COBWEBS")
+    p.add_argument("--yes", action="store_true")
+    p.set_defaults(run=cmd_databank_test)
 
     p = sub.add_parser("adinterval", help="how often the watch advertises (read-only)")
     p.add_argument("address")

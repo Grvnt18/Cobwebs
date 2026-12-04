@@ -35,6 +35,9 @@ Finding them:
   17-byte block.
 - If the survey is inconclusive, a **PacketLogger capture** of pasting a
   ringtone and pressing Send is decisive and takes one session.
+- The survey's 220-byte `0x3C` read looked like a chime ("KICK ASS") but is
+  the **Databank** note list. The chime is not among the empty-payload reads;
+  `0x22`, `0x42` and `0x43` (code 11, need a payload) remain the candidates.
 
 ## Accelerometer data
 

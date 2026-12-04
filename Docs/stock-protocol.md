@@ -333,13 +333,13 @@ Asked with an empty payload, `0x22`–`0x4F`:
 | `0x2D` | acknowledged, no data | **An action** — likely the beep heard during the survey |
 | `0x30` | `00 00 13 88 14` | **Steps goal 5000 and pulsometer beats 20**, matching the app |
 | `0x35` | 18 bytes | **World time offset −8 h and the weekday names `MOTUWETHFRSASU`**, matching the app |
-| `0x3C` | 220 bytes | **The custom chime**: `00`, then the name `KICK ASS`, then zeros |
+| `0x3C` | 220 bytes | **The databank**: 10 entries of 22 bytes; entry 1 is type `00` (note), text `KICK ASS` |
 | `0x22` `0x29` `0x31` `0x34` `0x3B` `0x42` `0x43` | code 11 | Real commands that need a payload |
 | `0x26` | error naming `0x23` | Answers as the time command. Leave alone |
 
 Reads and writes come in pairs, as `0x32`/`0x33` and `0x2E`/`0x2F` already did:
 `0x30`/`0x31` activity settings, `0x35`/`0x34` time display, `0x3C`/`0x3B`
-custom chime.
+databank.
 
 ### History
 
@@ -354,13 +354,19 @@ sleep tracking**, but the channel is now known; whether finer records exist is
 the next thing to find out. `0x29` needs a payload and may acknowledge or clear
 history after a sync, so nothing sends it.
 
-### Custom chime
+### Databank
 
-The watch keeps a custom chime called "KICK ASS". The leading `00` is plausibly
-the instrument, Pluck being the default. The rest of the 220 bytes were empty,
-so either the melody lives on later pages or it is stored compiled rather than
-as RTTTL text. Setting a known chime in the app and reading it back settles
-which.
+`0x3C` returns the app's **Databank** tab: 10 entries of 22 bytes each. Byte 0
+is the entry type (`00` = note), then up to 20 ASCII characters, then zero
+padding. The one entry in use is the note "KICK ASS", matching the app.
+
+`0x3B` is the write. It needs a payload; whether it takes the whole 220-byte
+bank or one indexed entry is what `databank-test` finds out, writing
+`COBWEBS` into entry 10 and restoring the bank afterwards.
+
+**The custom chime command is still unfound.** Candidates are `0x22`, `0x42`
+and `0x43` (all need a payload); a PacketLogger capture of the app's Custom
+Alarm Chime screen settles it if guessing does not.
 
 ### Alarms, decoded
 
