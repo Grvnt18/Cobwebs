@@ -35,6 +35,11 @@ Finding them:
   17-byte block.
 - If the survey is inconclusive, a **PacketLogger capture** of pasting a
   ringtone and pressing Send is decisive and takes one session.
+- **`chime-hunt`** (also stage 10 of `session2`) takes every safe read,
+  waits while one chime setting is changed in the app, reads again and prints
+  the bytes that moved. It flags the custom melody if its text shows up in any
+  read. Preset rings are already visible: the daily alarm chimes are the last
+  byte of each 4-byte slot in `0x2B`.
 - The survey's 220-byte `0x3C` read looked like a chime ("KICK ASS") but is
   the **Databank** note list. The chime is not among the empty-payload reads;
   `0x22`, `0x42` and `0x43` (code 11, need a payload) remain the candidates.

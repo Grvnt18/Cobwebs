@@ -143,6 +143,7 @@ class Link:
         self.buffer = bytearray()
         self.frames = asyncio.Queue()
         self.write_limit = FORGE_MAX_WRITE
+        self.last_error = None
 
     def _on_notify(self, _sender, data: bytearray):
         if self.verbose:
@@ -181,6 +182,7 @@ class Link:
         if self.verbose:
             print(f"  -> 0x{target:02X} {len(payload):3d}B payload  {hx(out)}")
 
+        self.last_error = None
         while not self.frames.empty():
             self.frames.get_nowait()
 
@@ -195,6 +197,7 @@ class Link:
                     code = got_payload[-1] if len(got_payload) > 1 else None
                     meaning = ERROR_CODES.get(code, "unknown code")
                     print(f"  <- ERROR for 0x{bad:02X}: code {code} ({meaning})")
+                    self.last_error = code
                     return None
                 if got_target == want:
                     print(f"  <- 0x{got_target:02X} ok  payload {hx(got_payload) or '(empty)'}"
@@ -205,6 +208,189 @@ class Link:
         except asyncio.TimeoutError:
             print(f"  <- no reply to 0x{target:02X} within {timeout}s")
             return None
+
+
+# ------------------------------------------------------------ chime hunt
+#
+# The app picks preset rings, sets an instrument and uploads a custom melody.
+# Whatever it stores, a read somewhere should change. Snapshot every safe read,
+# let the person change one thing in the app, snapshot again, and diff.
+
+SNAPSHOT_READS = [0x2B, 0x32, 0x2C, 0x30, 0x35, 0x2E, 0x37, 0x3C, 0x27]
+# Commands that need a payload: an empty request is refused with code 11, so
+# asking is inert, but a different refusal afterwards would be a clue.
+SNAPSHOT_REFUSED = [0x22, 0x42, 0x43]
+
+
+def _alarm_label(offset):
+    if offset in (3, 4):
+        return "main alarm time"
+    if offset == 5:
+        return "main alarm days"
+    if offset == 6:
+        return "main alarm snooze"
+    if offset == 7:
+        return "main alarm period"
+    if 8 <= offset <= 11:
+        return "unknown (main alarm chime?)"
+    if 12 <= offset < 32:
+        slot, field = divmod(offset - 12, 4)
+        return f"daily {slot + 1} " + ("hour", "minute", "enabled", "chime")[field]
+    return "unknown"
+
+
+SNAPSHOT_LABELS = {
+    0x2B: _alarm_label,
+    0x32: lambda o: f"settings bit byte {o}" if o < 4 else f"settings picker byte {o}",
+}
+
+
+def snapshot_targets():
+    unknown = [t for t in range(0x22, 0x50)
+               if t not in KNOWN_TARGETS and t not in NEVER_SURVEY]
+    return SNAPSHOT_READS + SNAPSHOT_REFUSED + unknown
+
+
+async def take_snapshot(address):
+    """Every safe read, with an empty payload. Nothing here writes."""
+    BleakClient, _ = _bleak()
+    shot = {}
+    print(f"Connecting to {address} ...")
+    async with BleakClient(address, timeout=30.0) as client:
+        link = Link(client, verbose=False)
+        await link.start()
+        for target in snapshot_targets():
+            reply = await link.request(target, b"", 2.5)
+            if reply is not None:
+                shot[target] = ("data", bytes(reply))
+            elif link.last_error is not None:
+                shot[target] = ("error", link.last_error)
+            else:
+                shot[target] = ("silent", None)
+            await asyncio.sleep(0.2)
+    return shot
+
+
+def diff_snapshots(before, after):
+    """Lines describing what moved; empty if nothing did."""
+    lines = []
+    for target in sorted(set(before) | set(after)):
+        old, new = before.get(target), after.get(target)
+        if old == new:
+            continue
+        name = KNOWN_TARGETS.get(target, "unknown")
+        if old and new and old[0] == new[0] == "data":
+            a, b = old[1], new[1]
+            if len(a) != len(b):
+                lines.append(f"0x{target:02X} {name}: length {len(a)} -> {len(b)}")
+            label = SNAPSHOT_LABELS.get(target, lambda o: "")
+            for i in range(max(len(a), len(b))):
+                x = a[i] if i < len(a) else None
+                y = b[i] if i < len(b) else None
+                if x != y:
+                    fx = "--" if x is None else f"{x:02x}"
+                    fy = "--" if y is None else f"{y:02x}"
+                    extra = f"  ({label(i)})" if label(i) else ""
+                    bits = ""
+                    if x is not None and y is not None:
+                        bits = f"  bits {x:08b} -> {y:08b}"
+                    lines.append(f"0x{target:02X} {name}: byte {i:3d}  {fx} -> {fy}{bits}{extra}")
+            if printable(a) != printable(b):
+                lines.append(f"0x{target:02X} as text: {printable(b)!r}")
+        else:
+            lines.append(f"0x{target:02X} {name}: {old} -> {new}")
+    return lines
+
+
+def melody_hits(shot, marker=b"cobwebs"):
+    hits = []
+    for target, (kind, value) in shot.items():
+        if kind == "data" and marker in value.lower():
+            hits.append(target)
+    return hits
+
+
+CHIME_ROUNDS = [
+    "Custom Alarm Chime: paste cobwebs:d=4,o=5,b=120:c,e,g,c6 and press Send",
+    "Custom Alarm Chime: change only the instrument (not Pluck)",
+    "Main alarm: pick a different ring from the list",
+    "Daily alarm 1: pick a different ring from the list",
+    "Any other ring or chime picker the app has (hourly chime, timer, ...)",
+]
+
+
+async def _snapshot_with_retry(address):
+    while True:
+        try:
+            return await take_snapshot(address)
+        except Exception as exc:
+            print(f"\n[snapshot failed: {type(exc).__name__}: {exc}]")
+            again = _ask("Close the Ollee app, turn phone Bluetooth off, wake the "
+                         "watch, then Enter to retry, or s to skip:")
+            if again == "s":
+                return None
+
+
+async def chime_hunt(address, rounds=None):
+    """Guided rounds: change one thing in the app, see which bytes moved."""
+    rounds = list(rounds or CHIME_ROUNDS)
+    found = []
+    print("Taking the starting snapshot (reads only).")
+    previous = await _snapshot_with_retry(address)
+    if previous is None:
+        return found
+    number = 0
+    while True:
+        number += 1
+        suggestion = rounds.pop(0) if rounds else "anything else chime related"
+        print("\n" + "-" * 60)
+        print(f"Round {number}. Suggested change: {suggestion}")
+        print("  1. Phone Bluetooth ON, open the Ollee app, connect.")
+        print("  2. Make that ONE change and let the app send it to the watch.")
+        print("  3. Close the Ollee app fully, phone Bluetooth OFF.")
+        what = _ask("Type what you changed (Enter = the suggestion, d = done):")
+        if what == "d":
+            break
+        what = what or suggestion
+        current = await _snapshot_with_retry(address)
+        if current is None:
+            break
+        changes = diff_snapshots(previous, current)
+        print(f"\nRound {number}: {what}")
+        if changes:
+            for line in changes:
+                print("  " + line)
+        else:
+            print("  nothing changed in any read")
+        hits = [t for t in melody_hits(current) if t not in melody_hits(previous)]
+        if hits:
+            print("  MELODY TEXT FOUND in " + ", ".join(f"0x{t:02X}" for t in hits))
+        found.append((what, changes, hits))
+        previous = current
+    print("\n" + "=" * 60)
+    print("CHIME HUNT SUMMARY")
+    for what, changes, hits in found:
+        print(f"  {what}")
+        print(f"    {len(changes)} change(s)" + (", melody appeared in " + ", ".join(f"0x{t:02X}" for t in hits)
+                if hits else ""))
+    return found
+
+
+async def cmd_chime_hunt(args):
+    import datetime
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M")
+    path = os.path.expanduser(f"~/ollee-chimes-{stamp}.txt")
+    screen = sys.stdout
+    with open(path, "w") as report:
+        sys.stdout = _Tee(screen, report)
+        try:
+            print(f"Ollee chime hunt {stamp}, watch {args.address}")
+            await chime_hunt(args.address)
+        finally:
+            sys.stdout = screen
+    print(f"\nReport saved: {path}")
+    print("Send that file back.")
+
 
 # ------------------------------------------------------------- subcommands
 
@@ -1647,6 +1833,16 @@ async def cmd_session2(args):
                             _ask("Did the watch show COBWEBS as entry 10? [y/n]")))
         await _stage("9. Advertising interval",
                      lambda: cmd_adinterval(ns(seconds=60.0)), results)
+        if _ask("Hunt for the chime settings? Needs the Ollee app on your "
+                "phone, about 2 minutes a round. [Y/n]") != "n":
+            hunt = []
+
+            async def run_hunt():
+                hunt.extend(await chime_hunt(address))
+            await _stage("10. Chime hunt", run_hunt, results)
+            for what, changes, hits in hunt:
+                answers.append((f"Chime: {what}"[:40],
+                                f"{len(changes)} change(s)" + (" + melody" if hits else "")))
 
         print("\n" + "=" * 60)
         print("SUMMARY")
@@ -1809,6 +2005,10 @@ def main():
     p = sub.add_parser("session2", help="the follow-up run, guided, into one report")
     p.add_argument("address")
     p.set_defaults(run=cmd_session2)
+
+    p = sub.add_parser("chime-hunt", help="change chimes in the app, see what moves (reads only)")
+    p.add_argument("address")
+    p.set_defaults(run=cmd_chime_hunt)
 
     p = sub.add_parser("history", help="read the activity history (read-only)")
     p.add_argument("address")
