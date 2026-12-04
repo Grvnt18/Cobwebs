@@ -127,13 +127,16 @@ public func encodeFaceName(_ name: String) -> Data? {
 
 /// Builds the payload for one script chunk.
 ///
-///     [0]    0
+///     [0]    slot
 ///     [1..2] chunk index (big endian)
 ///     [3..4] total script length (big endian)
 ///     [5...] up to 200 script bytes
-public func chunkPayload(index: Int, totalLength: Int, data: Data) -> Data {
+public func chunkPayload(slot: Slot, index: Int, totalLength: Int, data: Data) -> Data {
     var out = Data(capacity: data.count + 5)
-    out.append(0)
+    // The slot, again. Name and version carry it too, but the watch files the
+    // script by this byte alone: sending 0 here put a Forge C install's code
+    // into Forge A, on hardware, on 3 December 2026.
+    out.append(slot.rawValue)
     out.append(UInt8(truncatingIfNeeded: index >> 8))
     out.append(UInt8(truncatingIfNeeded: index))
     out.append(UInt8(truncatingIfNeeded: totalLength >> 8))

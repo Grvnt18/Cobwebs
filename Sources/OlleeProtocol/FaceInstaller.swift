@@ -115,11 +115,17 @@ public struct FaceInstaller {
                 lastPercent = percent
             }
 
-            _ = try await session.request(
+            let reply = try await session.request(
                 target: Target.chunk,
-                payload: chunkPayload(index: index, totalLength: script.count, data: slice),
+                payload: chunkPayload(slot: slot, index: index,
+                                      totalLength: script.count, data: slice),
                 timeout: 6
             )
+            // Each reply is [done, next index hi, next index lo]. The last one
+            // must say done, or the slot holds a partial face.
+            if index == chunks - 1 {
+                guard reply.payload.first == 1 else { throw OlleeError.installIncomplete }
+            }
         }
 
         onProgress(.done(next))

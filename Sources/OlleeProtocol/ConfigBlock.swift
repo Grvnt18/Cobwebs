@@ -182,6 +182,12 @@ public struct ConfigWriter {
         return .success(updated)
     }
 
+    /// How long to wait before reading back. On hardware a read straight after
+    /// a write returned the old block even though the write had taken effect —
+    /// the watch went silent as asked — so re-read after a pause, and retry.
+    public static let readBackDelay: TimeInterval = 1.0
+    public static let readBackAttempts = 5
+
     /// Check a write landed. The research is explicit that a write should be
     /// followed by a reread and a whole-payload comparison.
     public func verify(wrote intended: ConfigBlock, readBack: ConfigBlock)

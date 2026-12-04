@@ -26,9 +26,10 @@ final class PayloadTests: XCTestCase {
     }
 
     func testChunkPayloadLayout() {
-        let payload = chunkPayload(index: 3, totalLength: 1000, data: Data([0xDE, 0xAD]))
+        let payload = chunkPayload(slot: .c, index: 3, totalLength: 1000,
+                                   data: Data([0xDE, 0xAD]))
         XCTAssertEqual([UInt8](payload), [
-            0x00,
+            0x02,              // slot C
             0x00, 0x03,        // index, big endian
             0x03, 0xE8,        // total length 1000, big endian
             0xDE, 0xAD

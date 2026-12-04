@@ -282,3 +282,117 @@ Two findings from those screens are worth repeating here. The app's Forge
 screen shows **three slots**, confirming the error-5 result from the other
 direction. And the watch plays **RTTTL melodies with a selectable instrument**
 for alarms, so the hardware has pitch even though Forge faces do not.
+
+---
+
+# Second hardware session, 3 December 2026
+
+## Installing works — with the slot in the right byte
+
+The first real install, Coin Flip to Forge C, transferred all eight chunks and
+the face ran. But its **code landed in Forge A**, while the name "Coin" and
+version 1.2 landed on Forge C.
+
+The cause: the first byte of every `0x41` chunk is **the slot**, and Cobwebs
+sent `0`. Name (`0x3E`) and version (`0x40`) carry the slot too, but the watch
+files the script by the chunk's byte alone. Fixed in both the probe and the
+Swift, with a regression test that every chunk names its slot.
+
+Each chunk is acknowledged with `[done, next index hi, next index lo]`; the last
+one answers `01 00 00`. Cobwebs now requires that final `01`, and the probe reads
+every slot's name before and after an install and shows what changed.
+
+## Settings writes work
+
+`0x33` is acknowledged and takes effect — the watch went silent with audio mute
+on and beeped again with it off. But **a read straight after the write returns
+the old block**. A fresh connection a few seconds later showed the new value.
+Verification now waits a second and re-reads, up to five times.
+
+## The error codes
+
+| Code | Meaning |
+| --- | --- |
+| 5 | Out of range — slot 3 |
+| 10 | No such command |
+| 11 | **The command exists, but needs a payload** |
+
+Code 11 is the useful one: it marks a real command we have not yet learned to
+call. And since everything from `0x44` up returns 10, the dispatcher on this
+firmware ends at `0x43`.
+
+## What the survey found
+
+Asked with an empty payload, `0x22`–`0x4F`:
+
+| Target | Reply | What it is |
+| --- | --- | --- |
+| `0x27` | 4 bytes, `40` | History record count |
+| `0x28` | 16 bytes | **A history record** — see below |
+| `0x2C` | `01 00 00 00` | Unknown read |
+| `0x2D` | acknowledged, no data | **An action** — likely the beep heard during the survey |
+| `0x30` | `00 00 13 88 14` | **Steps goal 5000 and pulsometer beats 20**, matching the app |
+| `0x35` | 18 bytes | **World time offset −8 h and the weekday names `MOTUWETHFRSASU`**, matching the app |
+| `0x3C` | 220 bytes | **The custom chime**: `00`, then the name `KICK ASS`, then zeros |
+| `0x22` `0x29` `0x31` `0x34` `0x3B` `0x42` `0x43` | code 11 | Real commands that need a payload |
+| `0x26` | error naming `0x23` | Answers as the time command. Leave alone |
+
+Reads and writes come in pairs, as `0x32`/`0x33` and `0x2E`/`0x2F` already did:
+`0x30`/`0x31` activity settings, `0x35`/`0x34` time display, `0x3C`/`0x3B`
+custom chime.
+
+### History
+
+```
+00 00 00 00 | 6b 10 5c a0 | 6b 10 6a b0 | 00 00 00 b7
+index 0      Wed 2 Dec 18:00  -> 19:00      value 183
+```
+
+An hour-long bucket on the hour, with a value of 183 — very likely steps. That
+is the record the app syncs to Apple Health. **One hour is far too coarse for
+sleep tracking**, but the channel is now known; whether finer records exist is
+the next thing to find out. `0x29` needs a payload and may acknowledge or clear
+history after a sync, so nothing sends it.
+
+### Custom chime
+
+The watch keeps a custom chime called "KICK ASS". The leading `00` is plausibly
+the instrument, Pluck being the default. The rest of the 220 bytes were empty,
+so either the melody lives on later pages or it is stored compiled rather than
+as RTTTL text. Setting a known chime in the app and reading it back settles
+which.
+
+### Alarms, decoded
+
+The 33-byte `0x2B` reply lines up with the app's Alarms screen:
+
+```
+01 00 00 | 06 32 | 36 | 00 | 05 | 01 00 00 ff | 07 00 00 0c  0b 12 00 06  ...  | 02
+           06:50   days  snooze period              daily 1: 07:00 off, chime 12
+```
+
+- Main alarm at **06:50**, snooze **off**, period **5** minutes, which matches.
+- Repeat days as a bitmask with bit 0 Sunday. The first session read `0x3E`,
+  Monday to Friday as the app showed; this one read `0x36`, which drops
+  Wednesday. Worth checking whether that changed in the app.
+- Five daily slots of four bytes — hour, minute, enabled, chime: 07:00 then
+  four at 11:18, all off, chimes 12, 6, 8, 7, 5. That is exactly the app's
+  Blocks, Indy, Dinosaur, Galactic, Plumber list.
+- Four bytes after the period, and the final `02`, are still unknown.
+
+## Timing
+
+**Watchdog: 200 seconds**, not 180. The 120-second keep-alive sits comfortably
+inside it.
+
+**Reconnect: 24 to 44 seconds**, mean 32, with one attempt not finding the
+watch at all. On Linux that includes BlueZ rediscovering the device, so it
+overstates what iOS would see. The advertising interval separates the watch's
+share from the scanner's.
+
+If it held on iOS, letting the link drop in the background would make
+notifications arrive half a minute late. Hence the most important open
+question: **does data sent by the watch reset the watchdog?** If it does, a
+face sending a heartbeat every two minutes keeps the link up indefinitely, and
+iOS never has to reconnect. `Faces/Heartbeat.js` and the `heartbeat`
+subcommand test exactly that.

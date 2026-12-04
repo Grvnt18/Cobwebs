@@ -33,7 +33,7 @@ function makeWatch() {
     subscribe: bits => state.log.push('subscribe:' + bits),
     unsubscribe: () => {},
     connected: () => true,
-    send: () => true,
+    send: data => { state.log.push('send:' + data); return true; },
     battery: () => 2.85,
     temperature: () => 21,
     steps: () => 1234,

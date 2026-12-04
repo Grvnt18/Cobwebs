@@ -355,7 +355,25 @@ function testSonnerie() {
   ok('exit leaves the LED off', !s.led);
 }
 
+function testHeartbeat() {
+  section('Heartbeat.js');
+  const w = makeWatch();
+  const f = w.load(face('Heartbeat.js'), 'init,enter,exit,a_short,clock_minute');
+  const s = w.state;
+  f.init();
+  ok('subscribes to the minute in the background', s.log.some(l => l.startsWith('subscribe:')));
+  w.clearLog();
+  for (let i = 0; i < 6; i++) f.clock_minute();
+  const sends = s.log.filter(l => l.startsWith('send:'));
+  ok('sends every two minutes (3 in 6)', sends.length === 3);
+  f.enter(); f.a_short();
+  ok('A sends one now', s.log.filter(l => l.startsWith('send:')).length === 4);
+  ok('display counts what it sent', s.main.includes('4'));
+  ok('no timers at all', s.timers.size === 0);
+}
+
 testNotifications();
+testHeartbeat();
 testMetronome();
 testCoinFlip();
 testSwiftAgreement();

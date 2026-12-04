@@ -12,6 +12,8 @@ final class MockWatch: WatchTransport, @unchecked Sendable {
     var storedVersion = FaceVersion(major: 2, minor: 7)
     var storedName = "OldFace"
     var assembledScript = Data()
+    /// The slot byte of every chunk received.
+    var chunkSlots: [UInt8] = []
     /// Targets to leave unanswered, to exercise timeout handling.
     var silentTargets: Set<UInt8> = []
     /// Split replies into pieces this size, to exercise reassembly.
@@ -57,12 +59,19 @@ final class MockWatch: WatchTransport, @unchecked Sendable {
             }
             return Frame(target: frame.replyTarget)
         case Target.chunk:
-            if bytes.count > 5 {
-                lock.lock()
-                assembledScript.append(Data(bytes[5...]))
-                lock.unlock()
-            }
-            return Frame(target: frame.replyTarget)
+            guard bytes.count > 5 else { return Frame(target: frame.replyTarget) }
+            let index = Int(bytes[1]) << 8 | Int(bytes[2])
+            let total = Int(bytes[3]) << 8 | Int(bytes[4])
+            lock.lock()
+            chunkSlots.append(bytes[0])
+            assembledScript.append(Data(bytes[5...]))
+            let done = assembledScript.count >= total
+            lock.unlock()
+            // As the watch does: [done, next index hi, next index lo].
+            let next = index + 1
+            return Frame(target: frame.replyTarget,
+                         payload: done ? Data([1, 0, 0])
+                                       : Data([0, UInt8(next >> 8), UInt8(next & 0xFF)]))
         default:
             return nil
         }
@@ -114,6 +123,20 @@ final class InstallSequenceTests: XCTestCase {
 
         let setName = watch.received.first { $0.target == Target.setName }
         XCTAssertEqual([UInt8](setName!.payload)[0], Slot.d.rawValue)
+    }
+
+    /// Regression: chunks carried slot 0 whatever the target, so a Forge C
+    /// install wrote its code into Forge A on real hardware.
+    func testEveryChunkCarriesTheTargetSlot() async throws {
+        let watch = MockWatch()
+        let installer = FaceInstaller(session: WatchSession(transport: watch))
+        let script = Data(repeating: 0x41, count: 450)
+
+        _ = try await installer.install(script: script, name: "Coin", to: .c)
+
+        XCTAssertEqual(watch.chunkSlots.count, 3)
+        XCTAssertEqual(Set(watch.chunkSlots), [Slot.c.rawValue],
+                       "every chunk must name slot C, not A")
     }
 
     func testRejectsOversizedScript() async {

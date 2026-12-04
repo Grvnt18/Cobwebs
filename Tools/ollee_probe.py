@@ -62,7 +62,11 @@ T_FACES     = 0x37   # -> 0x57, 108 bytes, 18 records of six
 T_TIME      = 0x24   # -> 0x44, 8 bytes LE: epoch seconds, signed offset
 T_ERROR     = 0x01   # the watch's error reply: [target, 00 00 00, code]
 
-ERROR_CODES = {5: "out of range or unsupported"}
+ERROR_CODES = {
+    5: "out of range",
+    10: "no such command",
+    11: "command exists but needs a payload",
+}
 
 # Never send these. 0x20 has a branch that loops forever; 0x21 enters the
 # firmware updater and resets the watch; the rest overwrite state wholesale.
@@ -71,6 +75,7 @@ FORBIDDEN = {
     0x21: "enters the firmware updater and resets the watch",
     0x33: "writes the whole settings block; read 0x32 first",
     0x36: "rewrites the whole face list",
+    0x29: "needs a payload and may acknowledge or clear activity history",
 }
 
 # Face ids 4-21 exist; only a few are named with any confidence.
@@ -451,16 +456,39 @@ async def cmd_install(args):
             sys.exit("The watch did not take the version.")
 
         print(f"\n-- {chunks} chunks --")
+        before_names = await read_slot_names(link)
+
+        last = None
         for index in range(chunks):
             piece = data[index * CHUNK_BYTES:(index + 1) * CHUNK_BYTES]
-            payload = bytes([0, index >> 8 & 0xFF, index & 0xFF,
+            # Byte 0 is the slot. It was 0 here until 3 Dec 2026, which put a
+            # Forge C install's code into Forge A on a real watch.
+            payload = bytes([slot, index >> 8 & 0xFF, index & 0xFF,
                              len(data) >> 8 & 0xFF, len(data) & 0xFF]) + piece
             print(f"  chunk {index + 1}/{chunks} ({len(piece)}B)")
-            if await link.request(T_CHUNK, payload, 6.0) is None:
+            last = await link.request(T_CHUNK, payload, 6.0)
+            if last is None:
                 sys.exit(f"Chunk {index} was not acknowledged. "
                          "Stopping: the slot now holds a partial face.")
 
+        # The watch answers [done, next hi, next lo]; the last must say done.
+        if not last or last[0] != 1:
+            print("\nThe watch did not report the face complete. Treat this "
+                  "slot as holding a partial face.")
+        after_names = await read_slot_names(link)
+        print("\nSlots before and after:")
+        for i, letter in enumerate(SLOTS[:3]):
+            mark = "  <- written" if before_names[i] != after_names[i] else ""
+            print(f"  Forge {letter}: {before_names[i]!r:24} -> {after_names[i]!r}{mark}")
         print(f"\nDone. Press M on the watch to reach Forge {SLOTS[slot]}.")
+
+
+async def read_slot_names(link):
+    names = []
+    for index in range(3):
+        reply = await link.request(T_READ_NAME, bytes([index]), 3.0)
+        names.append(reply.decode("ascii", "replace").strip() if reply else "?")
+    return names
 
 
 async def cmd_notify(args):
@@ -892,6 +920,14 @@ KNOWN_TARGETS = {
     0x39: "forge probe", 0x3D: "forge read slot name",
     0x3E: "forge write slot name", 0x3F: "forge read version",
     0x40: "forge write version", 0x41: "forge script chunk",
+    0x27: "history count", 0x28: "history record",
+    0x2C: "unknown read", 0x2D: "action, no payload",
+    0x30: "read activity settings", 0x31: "write activity settings",
+    0x34: "write time display", 0x35: "read time display",
+    0x3B: "write custom chime", 0x3C: "read custom chime",
+    0x22: "needs payload", 0x29: "needs payload — may clear history",
+    0x42: "needs payload", 0x43: "needs payload",
+    0x26: "answers as 0x23",
 }
 
 # Never send these, with or without a payload.
@@ -1101,16 +1137,222 @@ async def cmd_set(args):
         if reply is None:
             print("\nNo acknowledgement of the write. Reading back anyway.")
 
-        check = await link.request(T_CONFIG, b"", 5.0)
+        # A read straight after the write returns the old block even when the
+        # write has worked, so pause and re-read a few times.
+        check = None
+        for attempt in range(5):
+            await asyncio.sleep(1.0)
+            check = await link.request(T_CONFIG, b"", 5.0)
+            if check is not None and bytes(check) == bytes(updated):
+                break
         if check is None:
             sys.exit("Could not read back. Check the watch before writing again.")
         if bytes(check) == bytes(updated):
-            print(f"\nVerified: {name} is now {'on' if want else 'off'}.")
+            print(f"\nVerified after {attempt + 1}s: {name} is now "
+                  f"{'on' if want else 'off'}.")
         else:
             print(f"\nRead-back does not match what was sent.")
             print(f"  wanted: {hx(bytes(updated))}")
             print(f"  got   : {hx(check)}")
             print("Stop and work out why before writing again.")
+
+
+T_HISTORY_COUNT = 0x27
+T_HISTORY = 0x28
+T_ACTION = 0x2D
+T_ACTIVITY_READ = 0x30
+T_ACTIVITY_WRITE = 0x31
+T_CHIME_READ = 0x3C
+
+
+def _when(epoch):
+    import datetime
+    # The watch stores local wall time as if it were UTC, so format as UTC.
+    return datetime.datetime.fromtimestamp(
+        epoch, datetime.timezone.utc).strftime("%a %d %b %H:%M")
+
+
+def decode_history(payload):
+    if len(payload) < 16:
+        return f"{len(payload)}B {hx(payload)}"
+    index = int.from_bytes(payload[0:4], "big")
+    start = int.from_bytes(payload[4:8], "big")
+    end = int.from_bytes(payload[8:12], "big")
+    value = int.from_bytes(payload[12:16], "big")
+    span = (end - start) / 60
+    extra = f"  +{hx(payload[16:])}" if len(payload) > 16 else ""
+    return (f"#{index:<3} {_when(start)} -> {_when(end)[-5:]} "
+            f"({span:.0f} min)  value {value}{extra}")
+
+
+async def cmd_history(args):
+    """Read the activity history the app syncs to Apple Health."""
+    BleakClient, _ = _bleak()
+    async with BleakClient(args.address, timeout=30.0) as client:
+        link = Link(client, verbose=args.verbose)
+        await link.start()
+        count_raw = await link.request(T_HISTORY_COUNT, b"", 4.0)
+        if count_raw is None:
+            sys.exit("0x27 did not answer.")
+        count = int.from_bytes(count_raw[-4:], "big")
+        print(f"0x27 says {count} records.\n")
+
+        first = await link.request(T_HISTORY, b"", 4.0)
+        print(f"empty request  {decode_history(first) if first else 'no answer'}")
+
+        # Work out how the index is sent, trying the likeliest forms on #1.
+        form = None
+        for width in (4, 2, 1):
+            reply = await link.request(T_HISTORY, (1).to_bytes(width, "big"), 4.0)
+            if reply is not None:
+                form = width
+                print(f"index as {width} byte(s) works\n")
+                break
+        if form is None:
+            print("\nNo index form was accepted, so only the record above is "
+                  "readable this way.")
+            return
+
+        records = []
+        for index in range(min(count, args.limit)):
+            reply = await link.request(T_HISTORY, index.to_bytes(form, "big"), 4.0)
+            line = decode_history(reply) if reply else "no answer"
+            records.append(reply)
+            print(f"  {line}")
+        values = [int.from_bytes(r[12:16], "big") for r in records if r and len(r) >= 16]
+        if values:
+            print(f"\n{len(values)} records, values total {sum(values)}, "
+                  f"max {max(values)}")
+
+
+async def cmd_chime(args):
+    """Read the stored custom chime, page by page."""
+    BleakClient, _ = _bleak()
+    async with BleakClient(args.address, timeout=30.0) as client:
+        link = Link(client, verbose=False)
+        await link.start()
+        pages = []
+        first = await link.request(T_CHIME_READ, b"", 5.0)
+        if first is None:
+            sys.exit("0x3C did not answer.")
+        pages.append(first)
+        for page in range(1, 10):
+            reply = await link.request(T_CHIME_READ, bytes([page]), 5.0)
+            if reply is None or reply == first:
+                break
+            pages.append(reply)
+        for number, page in enumerate(pages):
+            used = page.rstrip(b"\x00")
+            print(f"page {number}: {len(page)}B, {len(used)} in use")
+            print(f"  hex  {hx(used)}")
+            print(f"  text {printable(used)!r}")
+        if len(pages) == 1:
+            print("\nOnly one page answered; a page number in the payload is "
+                  "either not how this command works or there is no more.")
+
+
+async def _activity(link):
+    reply = await link.request(T_ACTIVITY_READ, b"", 4.0)
+    if reply is None or len(reply) < 5:
+        return None
+    return reply
+
+
+async def cmd_activity_test(args):
+    """Prove a second write: nudge the steps goal by one and put it back."""
+    BleakClient, _ = _bleak()
+    async with BleakClient(args.address, timeout=30.0) as client:
+        link = Link(client, verbose=False)
+        await link.start()
+        original = await _activity(link)
+        if original is None:
+            sys.exit("0x30 did not answer.")
+        goal = int.from_bytes(original[0:4], "big")
+        print(f"steps goal {goal}, pulsometer beats {original[4]}  ({hx(original)})")
+        nudged = (goal + 1).to_bytes(4, "big") + bytes(original[4:])
+        for label, payload in (("nudge", nudged), ("restore", bytes(original))):
+            reply = await link.request(T_ACTIVITY_WRITE, payload, 5.0)
+            got = None
+            for _ in range(5):
+                await asyncio.sleep(1.0)
+                got = await _activity(link)
+                if got is not None and bytes(got) == payload:
+                    break
+            ok = got is not None and bytes(got) == payload
+            print(f"{label:<8} wrote {hx(payload)}  ack {'yes' if reply is not None else 'no'}"
+                  f"  read back {hx(got) if got else 'nothing'}  {'OK' if ok else 'MISMATCH'}")
+            if not ok:
+                print("Stopping. Check the steps goal in the Ollee app; it should be "
+                      f"{goal}.")
+                return
+        print(f"\n0x31 writes activity settings. Steps goal is back to {goal}.")
+
+
+async def cmd_adinterval(args):
+    """How often the watch advertises while nobody is connected."""
+    _, BleakScanner = _bleak()
+    loop = asyncio.get_event_loop()
+    seen = []
+
+    def on_seen(device, adv):
+        if device.address.lower() == args.address.lower():
+            seen.append(loop.time())
+
+    try:
+        scanner = BleakScanner(detection_callback=on_seen,
+                               bluez={"filters": {"DuplicateData": True}})
+    except TypeError:
+        scanner = BleakScanner(detection_callback=on_seen)
+    print(f"Listening {args.seconds:.0f}s for the watch's advertisements. "
+          "Nothing must be connected to it.")
+    await scanner.start()
+    await asyncio.sleep(args.seconds)
+    await scanner.stop()
+
+    if len(seen) < 2:
+        print(f"\nSeen {len(seen)} time(s). Too few to measure: the watch is "
+              "barely advertising, or the scanner merged the reports.")
+        return
+    gaps = sorted(b - a for a, b in zip(seen, seen[1:]))
+    print(f"\n{len(seen)} advertisements in {args.seconds:.0f}s")
+    print(f"  gap median {gaps[len(gaps) // 2]:.2f}s, longest {gaps[-1]:.2f}s")
+    print("  On iOS a background reconnect waits for the next advertisement, so")
+    print("  the longest gap is roughly the worst-case notification delay.")
+    print("  Linux can merge reports, so treat this as a lower bound on frequency.")
+
+
+async def cmd_heartbeat(args):
+    """Does data sent by the watch keep the link up past the watchdog?"""
+    BleakClient, _ = _bleak()
+    loop = asyncio.get_event_loop()
+    beats = []
+    print("Needs Faces/Heartbeat.js installed. We send nothing; the watch sends")
+    print(f"'hb' every two minutes. Watching up to {args.minutes:.0f} minutes.\n")
+    async with BleakClient(args.address, timeout=30.0) as client:
+        start = loop.time()
+
+        def on_beat(_sender, data):
+            beats.append(loop.time() - start)
+            print(f"  {beats[-1]:6.1f}s  watch sent {printable(bytes(data))!r}")
+
+        await client.start_notify(FORGE_TX, on_beat)
+        while client.is_connected and loop.time() - start < args.minutes * 60:
+            await asyncio.sleep(0.5)
+        elapsed = loop.time() - start
+        survived = client.is_connected
+
+    print()
+    if survived:
+        print(f"=> Still connected after {elapsed:.0f}s with {len(beats)} heartbeat(s), "
+              "well past the 200s watchdog.")
+        print("   Data from the watch resets the watchdog. A face can hold the link")
+        print("   open on its own, and iOS never needs to reconnect in the background.")
+    else:
+        print(f"=> Dropped after {elapsed:.0f}s, having received {len(beats)} heartbeat(s).")
+        if beats and elapsed > 200:
+            print("   It lasted past 200s, so the beats helped — but not indefinitely.")
+        else:
+            print("   Watch-sent data does not reset the watchdog; the phone has to send.")
 
 
 class _Tee:
@@ -1261,6 +1503,96 @@ async def cmd_session(args):
     print("Send that file back.")
 
 
+async def cmd_session2(args):
+    """The follow-up run: everything the first report raised."""
+    import datetime
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M")
+    path = os.path.expanduser(f"~/ollee-report2-{stamp}.txt")
+    report = open(path, "w")
+    screen = sys.stdout
+    sys.stdout = _Tee(screen, report)
+    results, answers = [], []
+    address = args.address
+    here = os.path.dirname(os.path.abspath(__file__))
+
+    def ns(**kw):
+        base = dict(address=address, quiet=False, yes=True, force=False, verbose=False)
+        base.update(kw)
+        return argparse.Namespace(**base)
+
+    def face(name):
+        return os.path.join(here, "..", "Faces", name)
+
+    try:
+        print(f"Ollee follow-up report {stamp}, watch {address}")
+
+        await _stage("1. Slots as they stand", lambda: cmd_slots(ns()), results)
+
+        if _ask("Install the Heartbeat test face to Forge A? A already holds Coin "
+                "Flip after the earlier bug, so nothing more is lost. [Y/n]") != "n":
+            await _stage("2. Install Heartbeat to Forge A",
+                         lambda: cmd_install(ns(file=face("Heartbeat.js"), slot="A",
+                                                name="Heartbeat", strip=False)),
+                         results)
+            answers.append(("Heartbeat shows on Forge A",
+                            _ask("Press M to Forge A. Does it show 'hb'? [y/n]")))
+            if _ask("Run the heartbeat test? About 8 minutes; leave everything "
+                    "alone. [Y/n]") != "n":
+                await _stage("3. Heartbeat vs the watchdog",
+                             lambda: cmd_heartbeat(ns(minutes=8.0)), results)
+
+        slot = _ask("Verify the slot fix by installing Coin Flip to B or C? That "
+                    "slot's face is replaced — only if you have its file. Type B "
+                    "or C, or Enter to skip:").upper()
+        if slot in ("B", "C"):
+            await _stage(f"4. Install Coin Flip to Forge {slot} (slot fix check)",
+                         lambda: cmd_install(ns(file=face("CoinFlip.js"), slot=slot,
+                                                name="Coin", strip=False)),
+                         results)
+            answers.append((f"Coin Flip runs on Forge {slot}",
+                            _ask(f"Press M to Forge {slot}, then A. Does it flip? [y/n]")))
+            answers.append(("Forge A still shows 'hb'",
+                            _ask("Now Forge A: does it still show 'hb'? This is the "
+                                 "real test. [y/n]")))
+
+        await _stage("5. Activity history",
+                     lambda: cmd_history(ns(limit=60)), results)
+        await _stage("6. Second write: steps goal +1 and back",
+                     lambda: cmd_activity_test(ns()), results)
+        await _stage("7. Action 0x2D",
+                     lambda: cmd_raw(ns(target="2d", payload="", timeout=4.0)),
+                     results)
+        answers.append(("0x2D made the watch beep",
+                        _ask("Did the watch just beep or do anything? Describe, or "
+                             "Enter for no:") or "no"))
+        await _stage("8. Custom chime pages", lambda: cmd_chime(ns()), results)
+        await _stage("9. Advertising interval",
+                     lambda: cmd_adinterval(ns(seconds=60.0)), results)
+
+        if _ask("Optional, needs the phone: set a custom chime in the Ollee app and "
+                "re-read it here? [y/N]") == "y":
+            _ask("On the phone: Bluetooth on, open Ollee, Alarms > Alarm Chime > "
+                 "custom, paste  Test:d=4,o=5,b=120:c6,8p,8e6,g,2a  and send it. "
+                 "Then quit the app, phone Bluetooth off, and press Enter.")
+            await _stage("10. Custom chime after setting a known one",
+                         lambda: cmd_chime(ns()), results)
+
+        print("\n" + "=" * 60)
+        print("SUMMARY")
+        print("=" * 60)
+        for title, outcome in results:
+            print(f"  {title:<52} {outcome}")
+        if answers:
+            print("\nWhat you observed:")
+            for question, answer in answers:
+                print(f"  {question:<40} {answer or '(no answer)'}")
+    finally:
+        sys.stdout = screen
+        report.close()
+    print(f"\nReport saved: {path}")
+    print("Send that file back.")
+
+
 async def cmd_raw(args):
     """Send any target with any payload and show the reply.
 
@@ -1402,6 +1734,30 @@ def main():
 
     p = sub.add_parser("solve", help="turn the recorded rounds into a bit map")
     p.set_defaults(run=cmd_solve, sync=True)
+
+    p = sub.add_parser("session2", help="the follow-up run, guided, into one report")
+    p.add_argument("address")
+    p.set_defaults(run=cmd_session2)
+
+    p = sub.add_parser("history", help="read the activity history (read-only)")
+    p.add_argument("address")
+    p.add_argument("--limit", type=int, default=60)
+    p.add_argument("--verbose", action="store_true")
+    p.set_defaults(run=cmd_history)
+
+    p = sub.add_parser("chime", help="read the stored custom chime (read-only)")
+    p.add_argument("address")
+    p.set_defaults(run=cmd_chime)
+
+    p = sub.add_parser("adinterval", help="how often the watch advertises (read-only)")
+    p.add_argument("address")
+    p.add_argument("--seconds", type=float, default=60.0)
+    p.set_defaults(run=cmd_adinterval)
+
+    p = sub.add_parser("heartbeat", help="does watch-sent data beat the watchdog")
+    p.add_argument("address")
+    p.add_argument("--minutes", type=float, default=8.0)
+    p.set_defaults(run=cmd_heartbeat)
 
     p = sub.add_parser("session", help="everything, guided, into one report file")
     p.add_argument("address")
