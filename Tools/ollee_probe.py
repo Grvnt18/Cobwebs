@@ -377,7 +377,20 @@ async def _snapshot_with_retry(address):
                 return None
 
 
-async def chime_hunt(address, rounds=None):
+SETTINGS_ROUNDS = [
+    "Device Settings > Time format: change to another choice",
+    "Device Settings > Time format: change to the remaining choice",
+    "Device Settings > Auto sleep period: change it",
+    "Device Settings > Nightly deep sleep: change the time",
+    "Device Settings > LIGHT button: change what it does",
+    "Device Settings > Backlight brightness: change it",
+    "Device Settings > Power profile: change it",
+    "Timer tab: change the timer length",
+    "Device Settings: any other setting with a list or a number",
+]
+
+
+async def chime_hunt(address, rounds=None, title="CHIME HUNT"):
     """Guided rounds: change one thing in the app, see which bytes moved."""
     rounds = list(rounds or CHIME_ROUNDS)
     found = []
@@ -388,7 +401,7 @@ async def chime_hunt(address, rounds=None):
     number = 0
     while True:
         number += 1
-        suggestion = rounds.pop(0) if rounds else "anything else chime related"
+        suggestion = rounds.pop(0) if rounds else "anything else, or d to finish"
         print("\n" + "-" * 60)
         print(f"Round {number}. Suggested change: {suggestion}")
         if "test tone" in suggestion:
@@ -396,7 +409,9 @@ async def chime_hunt(address, rounds=None):
         print("  1. Phone Bluetooth ON, open the Ollee app, connect.")
         print("  2. Make that ONE change and let the app send it to the watch.")
         print("  3. Close the Ollee app fully, phone Bluetooth OFF.")
-        what = _ask("Type what you changed (Enter = the suggestion, d = done):")
+        print("  Note the old and new value as the app shows them, e.g. 12h -> 24h.")
+        what = _ask("Type what you changed, old -> new (Enter = the suggestion, "
+                    "d = done):")
         if what == "d":
             break
         what = what or suggestion
@@ -424,12 +439,28 @@ async def chime_hunt(address, rounds=None):
         found.append((what, changes, hits))
         previous = current
     print("\n" + "=" * 60)
-    print("CHIME HUNT SUMMARY")
+    print(f"{title} SUMMARY")
     for what, changes, hits in found:
         print(f"  {what}")
         print(f"    {len(changes)} change(s)" + (", melody appeared in " + ", ".join(f"0x{t:02X}" for t in hits)
                 if hits else ""))
     return found
+
+
+async def cmd_settings_hunt(args):
+    import datetime
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M")
+    path = os.path.expanduser(f"~/ollee-settings-{stamp}.txt")
+    screen = sys.stdout
+    with open(path, "w") as report:
+        sys.stdout = _Tee(screen, report)
+        try:
+            print(f"Ollee settings hunt {stamp}, watch {args.address}")
+            await chime_hunt(args.address, SETTINGS_ROUNDS, "SETTINGS HUNT")
+        finally:
+            sys.stdout = screen
+    print(f"\nReport saved: {path}")
+    print("Send that file back.")
 
 
 async def cmd_chime_hunt(args):
@@ -2065,6 +2096,10 @@ def main():
     p = sub.add_parser("chime-hunt", help="change chimes in the app, see what moves (reads only)")
     p.add_argument("address")
     p.set_defaults(run=cmd_chime_hunt)
+
+    p = sub.add_parser("settings-hunt", help="change settings in the app, see what moves (reads only)")
+    p.add_argument("address")
+    p.set_defaults(run=cmd_settings_hunt)
 
     p = sub.add_parser("history", help="read the activity history (read-only)")
     p.add_argument("address")
