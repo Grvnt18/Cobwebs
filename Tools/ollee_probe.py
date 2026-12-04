@@ -1113,6 +1113,154 @@ async def cmd_set(args):
             print("Stop and work out why before writing again.")
 
 
+class _Tee:
+    """Write to the screen and the report at once."""
+    def __init__(self, *streams):
+        self.streams = streams
+
+    def write(self, data):
+        for stream in self.streams:
+            stream.write(data)
+            stream.flush()
+
+    def flush(self):
+        for stream in self.streams:
+            stream.flush()
+
+
+def _ask(question):
+    try:
+        return input(f"\n>>> {question} ").strip().lower()
+    except EOFError:
+        return ""
+
+
+async def _stage(title, coroutine_factory, results):
+    print("\n" + "#" * 60)
+    print(f"# {title}")
+    print("#" * 60)
+    while True:
+        try:
+            await coroutine_factory()
+            results.append((title, "done"))
+            return
+        except SystemExit as stop:
+            print(f"\n[stage stopped: {stop}]")
+            results.append((title, f"stopped: {stop}"))
+            return
+        except Exception as exc:
+            print(f"\n[stage failed: {type(exc).__name__}: {exc}]")
+            # The watch's radio switches itself off; that is the usual cause.
+            again = _ask("The watch may have turned Bluetooth off. Turn it back "
+                         "on and press Enter to retry, or type s to skip:")
+            if again == "s":
+                results.append((title, f"failed: {type(exc).__name__}: {exc}"))
+                return
+
+
+async def cmd_session(args):
+    """Everything in one guided run, written to one report."""
+    import datetime
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M")
+    path = os.path.expanduser(f"~/ollee-report-{stamp}.txt")
+    report = open(path, "w")
+    screen = sys.stdout
+    sys.stdout = _Tee(screen, report)
+    results, answers = [], []
+    address = args.address
+
+    def ns(**kw):
+        base = dict(address=address, quiet=False, yes=True, force=False)
+        base.update(kw)
+        return argparse.Namespace(**base)
+
+    try:
+        print(f"Ollee session report {stamp}, watch {address}")
+        print("Before starting: watch Bluetooth on, Ollee app quit, phone "
+              "Bluetooth off.")
+
+        # 1. Reads. Nothing on the watch changes.
+        await _stage("1. Services", lambda: cmd_gatt(ns()), results)
+        await _stage("2. Stock reads", lambda: cmd_stock(ns()), results)
+        await _stage("3. Forge slots", lambda: cmd_slots(ns()), results)
+
+        # 2. Survey. Empty requests only; 0x20 and 0x21 are never sent.
+        if _ask("Survey unknown commands? About 3 minutes. Watch the watch "
+                "while it runs. [Y/n]") != "n":
+            await _stage("4a. Survey 0x42-0x4F",
+                         lambda: cmd_survey(ns(start="42", end="4f", timeout=2.5,
+                                               gap=0.4, include_known=False)),
+                         results)
+            await _stage("4b. Survey 0x22-0x41",
+                         lambda: cmd_survey(ns(start="22", end="41", timeout=2.5,
+                                               gap=0.4, include_known=False)),
+                         results)
+            changed = _ask("Did the watch's screen change, beep, or reset during "
+                           "the survey? Describe, or press Enter for no:")
+            answers.append(("Watch changed during survey", changed or "no"))
+        else:
+            results.append(("4. Survey", "skipped"))
+
+        # 3. The first settings write, checked by ear.
+        if _ask("Test the settings write on audio mute? [Y/n]") != "n":
+            await _stage("5a. Audio mute ON",
+                         lambda: cmd_set(ns(setting="audio mute", value="on")),
+                         results)
+            answers.append(("Silent after mute on",
+                            _ask("Press a button on the watch. Was it silent? [y/n]")))
+            await _stage("5b. Audio mute OFF",
+                         lambda: cmd_set(ns(setting="audio mute", value="off")),
+                         results)
+            answers.append(("Beeps back after mute off",
+                            _ask("Press a button again. Does it beep? [y/n]")))
+        else:
+            results.append(("5. Settings write", "skipped"))
+
+        # 4. Face install, only with a slot the user chooses to give up.
+        slot = _ask("Install Coin Flip to test the face install? It OVERWRITES a "
+                    "slot. Type A, B or C, or press Enter to skip:").upper()
+        if slot in ("A", "B", "C"):
+            await _stage(f"6. Install Coin Flip to Forge {slot}",
+                         lambda: cmd_install(ns(file=os.path.join(
+                             os.path.dirname(os.path.abspath(__file__)),
+                             "..", "Faces", "CoinFlip.js"),
+                             slot=slot, name="Coin", strip=False)),
+                         results)
+            answers.append(("Coin Flip runs on the watch",
+                            _ask(f"Press M to reach Forge {slot}, then A. Does it "
+                                 "flip? [y/n]")))
+        else:
+            results.append(("6. Install", "skipped"))
+
+        # 5. Timing. Mostly waiting.
+        if _ask("Run the timing tests? About 5 minutes, mostly waiting. [Y/n]") != "n":
+            await _stage("7a. Watchdog: idle drop",
+                         lambda: cmd_watchdog(ns(mode="idle", limit=600.0)),
+                         results)
+            await _stage("7b. Watchdog: reconnect x5",
+                         lambda: cmd_watchdog(ns(mode="reconnect", limit=30.0,
+                                                 count=5, gap=5.0)),
+                         results)
+        else:
+            results.append(("7. Timing", "skipped"))
+
+        print("\n" + "=" * 60)
+        print("SUMMARY")
+        print("=" * 60)
+        for title, outcome in results:
+            print(f"  {title:<40} {outcome}")
+        if answers:
+            print("\nWhat you observed:")
+            for question, answer in answers:
+                print(f"  {question:<40} {answer or '(no answer)'}")
+    finally:
+        sys.stdout = screen
+        report.close()
+
+    print(f"\nReport saved: {path}")
+    print("Send that file back.")
+
+
 async def cmd_raw(args):
     """Send any target with any payload and show the reply.
 
@@ -1254,6 +1402,10 @@ def main():
 
     p = sub.add_parser("solve", help="turn the recorded rounds into a bit map")
     p.set_defaults(run=cmd_solve, sync=True)
+
+    p = sub.add_parser("session", help="everything, guided, into one report file")
+    p.add_argument("address")
+    p.set_defaults(run=cmd_session)
 
     p = sub.add_parser("survey", help="ask unknown targets with no payload (read-ish)")
     p.add_argument("address")

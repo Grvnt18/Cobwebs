@@ -1,5 +1,17 @@
 # Tools
 
+## The quick way
+
+```
+./venv/bin/python ollee_probe.py session <ADDRESS>
+```
+
+Runs everything below in order — services, stock reads, slots, a command
+survey, the first settings write, an optional face install and the timing
+tests — asking you only when it needs your eyes or ears. Everything, including
+your answers, goes into one file, `~/ollee-report-<date>.txt`. If the watch's
+radio drops mid-run it offers a retry rather than failing every later stage.
+
 ## facetests/
 
 Runs every face against a simulated watch — the two beep lengths, the LED, the
