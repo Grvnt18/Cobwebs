@@ -2132,6 +2132,10 @@ def main():
     p.add_argument("--verbose", action="store_true")
     p.set_defaults(run=cmd_history)
 
+    p = sub.add_parser("activity-test", help="steps goal +1, check, put it back (writes)")
+    p.add_argument("address")
+    p.set_defaults(run=cmd_activity_test)
+
     p = sub.add_parser("databank", help="read the ten databank entries (read-only)")
     p.add_argument("address")
     p.set_defaults(run=cmd_databank)
