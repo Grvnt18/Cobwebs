@@ -355,12 +355,13 @@ def melody_hits(shot, marker=b"cobwebs"):
 
 
 CHIME_ROUNDS = [
-    "Alarms > Alarm > Alarm Chime: Classic -> Westminster",
-    "Alarms > Alarm > Hourly Chime: switch ON",
+    "Alarms > Alarm > Sound > Alarm Chime ...: Classic -> Westminster",
+    "Alarms > Alarm > Sound > Hourly Chime: switch ON",
     "Hourly Chime dial: drag the START handle to 6 AM",
     "Hourly Chime dial: drag the END handle to 6 PM",
-    "Alarm Chime ... menu: custom chime (the test tone below), Send",
-    "Custom chime: change only the instrument (not Pluck)",
+    "Settings (gear) > Custom Alarm Chime: paste the test tone below, Send",
+    "Settings (gear) > Custom Alarm Chime: change only the instrument (not Pluck)",
+    "Alarm Chime ...: pick the custom chime, if the list has one",
     "Alarms > Daily Alarm 1: pick a different ring",
 ]
 
