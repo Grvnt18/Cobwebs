@@ -310,6 +310,10 @@ def diff_snapshots(before, after):
 # (d=8, o=6, b=123 = 0x7B) and notes that strictly climb then fall, so it shows
 # up whether the watch keeps the text or a compiled form.
 TEST_TONE = "cobwebs:d=8,o=6,b=123:c,d,e,f,g,a,b,c7,p,c7,b,a,g,f,e,d,c"
+# The replacement: down first, slower, lower, longer notes. Every header value
+# and every note differs, so a round that swaps one for the other moves
+# exactly the bytes that hold the melody.
+TEST_TONE_2 = "spiders:d=4,o=5,b=88:c6,b,a,g,f,e,d,c,p,c,d,e,f,g,a,b,c6"
 
 
 def _runs(values, rising):
@@ -324,7 +328,7 @@ def _runs(values, rising):
 
 
 def scale_signature(data, length=7):
-    """Where a climb of `length`+ values is followed by a fall of `length`+.
+    """Where a climb of `length`+ values meets a fall of `length`+, either way.
 
     Tries bytes and 16-bit values in both byte orders, at record strides of
     one to six values, because the compiled layout is unknown.
@@ -339,19 +343,38 @@ def scale_signature(data, length=7):
                     offsets = list(picks)
                     ups = [r for r in _runs(values, True) if r[1] - r[0] >= length]
                     downs = [r for r in _runs(values, False) if r[1] - r[0] >= length]
-                    for up in ups:
-                        for down in downs:
-                            if 0 <= down[0] - (up[1] - 1) <= 3:
-                                found.append((offsets[up[0]], width, order, stride))
+                    # Up then down is test tone 1; down then up is test tone 2.
+                    for first, second in ((ups, downs), (downs, ups)):
+                        for a in first:
+                            for b in second:
+                                if 0 <= b[0] - (a[1] - 1) <= 3:
+                                    found.append((offsets[a[0]], width, order, stride))
     return sorted(set(found))
 
 
-def melody_hits(shot, marker=b"cobwebs"):
+def melody_hits(shot, markers=(b"cobwebs", b"spiders")):
     hits = []
     for target, (kind, value) in shot.items():
-        if kind == "data" and marker in value.lower():
+        if kind == "data" and any(mk in value.lower() for mk in markers):
             hits.append(target)
     return hits
+
+
+def report_tone(shot, title):
+    """Look for a test tone already present in one snapshot."""
+    hits = melody_hits(shot)
+    if hits:
+        print(f"  {title}: MELODY TEXT FOUND in "
+              + ", ".join(f"0x{t:02X}" for t in hits))
+    for target, (kind, value) in sorted(shot.items()):
+        if kind != "data":
+            continue
+        for offset, width, order, stride in scale_signature(value)[:3]:
+            print(f"  {title}: SCALE PATTERN in 0x{target:02X} at byte {offset} "
+                  f"({width * 8}-bit {order}, every {stride} bytes)")
+    for target, (kind, value) in sorted(shot.items()):
+        if kind == "data":
+            print(f"  {title}: 0x{target:02X} {len(value)}B  {hx(value)}")
 
 
 CHIME_ROUNDS = [
@@ -359,7 +382,7 @@ CHIME_ROUNDS = [
     "Alarms > Alarm > Sound > Hourly Chime: switch ON",
     "Hourly Chime dial: drag the START handle to 6 AM",
     "Hourly Chime dial: drag the END handle to 6 PM",
-    "Settings (gear) > Custom Alarm Chime: paste the test tone below, Send",
+    "Settings (gear) > Custom Alarm Chime: replace it with test tone 2 below, Send",
     "Settings (gear) > Custom Alarm Chime: change only the instrument (not Pluck)",
     "Alarm Chime ...: pick the custom chime, if the list has one",
     "Alarms > Daily Alarm 1: pick a different ring",
@@ -399,14 +422,15 @@ async def chime_hunt(address, rounds=None, title="CHIME HUNT"):
     previous = await _snapshot_with_retry(address)
     if previous is None:
         return found
+    report_tone(previous, "start")
     number = 0
     while True:
         number += 1
         suggestion = rounds.pop(0) if rounds else "anything else, or d to finish"
         print("\n" + "-" * 60)
         print(f"Round {number}. Suggested change: {suggestion}")
-        if "test tone" in suggestion:
-            print(f"  Test tone: {TEST_TONE}")
+        if "test tone 2" in suggestion:
+            print(f"  Test tone 2: {TEST_TONE_2}")
         print("  1. Phone Bluetooth ON, open the Ollee app, connect.")
         print("  2. Make that ONE change and let the app send it to the watch.")
         print("  3. Close the Ollee app fully, phone Bluetooth OFF.")
