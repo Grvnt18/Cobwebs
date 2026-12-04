@@ -306,6 +306,46 @@ def diff_snapshots(before, after):
     return lines
 
 
+# The test tone: an octave up, a rest, the octave down. Unusual header values
+# (d=8, o=6, b=123 = 0x7B) and notes that strictly climb then fall, so it shows
+# up whether the watch keeps the text or a compiled form.
+TEST_TONE = "cobwebs:d=8,o=6,b=123:c,d,e,f,g,a,b,c7,p,c7,b,a,g,f,e,d,c"
+
+
+def _runs(values, rising):
+    """(start, end) of strictly monotonic runs, end exclusive."""
+    runs, start = [], 0
+    for i in range(1, len(values) + 1):
+        if i == len(values) or not (values[i] > values[i - 1] if rising
+                                    else values[i] < values[i - 1]):
+            runs.append((start, i))
+            start = i
+    return runs
+
+
+def scale_signature(data, length=7):
+    """Where a climb of `length`+ values is followed by a fall of `length`+.
+
+    Tries bytes and 16-bit values in both byte orders, at record strides of
+    one to six values, because the compiled layout is unknown.
+    """
+    found = []
+    for width in (1, 2):
+        for order in ("big", "little")[: 1 if width == 1 else 2]:
+            for stride in range(width, 7 * width):
+                for phase in range(stride):
+                    picks = range(phase, len(data) - width + 1, stride)
+                    values = [int.from_bytes(data[i:i + width], order) for i in picks]
+                    offsets = list(picks)
+                    ups = [r for r in _runs(values, True) if r[1] - r[0] >= length]
+                    downs = [r for r in _runs(values, False) if r[1] - r[0] >= length]
+                    for up in ups:
+                        for down in downs:
+                            if 0 <= down[0] - (up[1] - 1) <= 3:
+                                found.append((offsets[up[0]], width, order, stride))
+    return sorted(set(found))
+
+
 def melody_hits(shot, marker=b"cobwebs"):
     hits = []
     for target, (kind, value) in shot.items():
@@ -319,7 +359,7 @@ CHIME_ROUNDS = [
     "Alarms > Alarm > Hourly Chime: switch ON",
     "Hourly Chime dial: drag the START handle to 6 AM",
     "Hourly Chime dial: drag the END handle to 6 PM",
-    "Alarm Chime ... menu: custom chime cobwebs:d=4,o=5,b=120:c,e,g,c6, Send",
+    "Alarm Chime ... menu: custom chime (the test tone below), Send",
     "Custom chime: change only the instrument (not Pluck)",
     "Alarms > Daily Alarm 1: pick a different ring",
 ]
@@ -351,6 +391,8 @@ async def chime_hunt(address, rounds=None):
         suggestion = rounds.pop(0) if rounds else "anything else chime related"
         print("\n" + "-" * 60)
         print(f"Round {number}. Suggested change: {suggestion}")
+        if "test tone" in suggestion:
+            print(f"  Test tone: {TEST_TONE}")
         print("  1. Phone Bluetooth ON, open the Ollee app, connect.")
         print("  2. Make that ONE change and let the app send it to the watch.")
         print("  3. Close the Ollee app fully, phone Bluetooth OFF.")
@@ -371,6 +413,14 @@ async def chime_hunt(address, rounds=None):
         hits = [t for t in melody_hits(current) if t not in melody_hits(previous)]
         if hits:
             print("  MELODY TEXT FOUND in " + ", ".join(f"0x{t:02X}" for t in hits))
+        for target, (kind, value) in sorted(current.items()):
+            old = previous.get(target)
+            if kind != "data" or (old and old[0] == "data" and old[1] == value):
+                continue
+            for offset, width, order, stride in scale_signature(value)[:3]:
+                print(f"  SCALE PATTERN in 0x{target:02X} at byte {offset} "
+                      f"({width * 8}-bit {order}, every {stride} bytes): "
+                      "probably the test tone, compiled")
         found.append((what, changes, hits))
         previous = current
     print("\n" + "=" * 60)
