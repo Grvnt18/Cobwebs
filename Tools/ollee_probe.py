@@ -1884,6 +1884,7 @@ async def cmd_session2(args):
     results, answers = [], []
     address = args.address
     here = os.path.dirname(os.path.abspath(__file__))
+    _bleak()  # stop here, not at every stage, if bleak is missing
 
     def ns(**kw):
         base = dict(address=address, quiet=False, yes=True, force=False, verbose=False)
@@ -2064,6 +2065,10 @@ PLACEHOLDER = "AA:BB:CC:DD:EE:FF"
 def check_address(args):
     """The examples all use a placeholder, which is easy to paste by mistake."""
     address = getattr(args, "address", None)
+    if address and "X" in address.upper() and ":" in address:
+        sys.exit(f"{address} is still the placeholder. Set your real address "
+                 "first, e.g.\n  W=00:80:E1:..:..:..\nor find it with:\n"
+                 "  ollee_probe.py scan")
     if address and address.upper() == PLACEHOLDER:
         sys.exit(f"{PLACEHOLDER} is the example address from the docs, not your "
                  "watch.\n\nRun this first to find the real one:\n"
