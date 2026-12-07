@@ -223,21 +223,16 @@ SNAPSHOT_REFUSED = [0x22, 0x42, 0x43]
 
 
 def _alarm_label(offset):
-    if offset in (3, 4):
-        return "main alarm time"
-    if offset == 5:
-        return "main alarm days"
-    if offset == 6:
-        return "main Alarm Chime (0 Classic, 2 Westminster)"
-    if offset == 7:
-        return "main alarm period"
-    if offset == 8:
-        return "unknown (01 so far)"
-    if offset in (9, 10, 11):
-        return "hourly chime? 24 bits, one per hour?"
+    names = {0: "main alarm on", 1: "hourly chime on", 2: "snooze on",
+             3: "main alarm hour", 4: "main alarm minute", 5: "main alarm days",
+             6: "alarm chime", 7: "snooze period", 8: "hourly hours 0-7",
+             9: "hourly hours 8-15", 10: "hourly hours 16-23", 11: "unknown (ff)",
+             32: "custom chime instrument"}
+    if offset in names:
+        return names[offset]
     if 12 <= offset < 32:
         slot, field = divmod(offset - 12, 4)
-        return f"daily {slot + 1} " + ("hour", "minute", "enabled", "chime")[field]
+        return f"daily {slot + 1} " + ("hour", "minute", "on", "chime")[field]
     return "unknown"
 
 
@@ -633,52 +628,181 @@ async def test_name(address):
         await client.__aexit__(None, None, None)
 
 
+# The 0x2B read and the 0x25 write are NOT the same layout. The write has a
+# "play now" byte at offset 8 and stops before the read's last byte (the
+# custom chime instrument, which 0x25 does not set):
+#
+#   read  (33): R[0:8] | R[8:32]           | R[32] instrument
+#   write (33): R[0:8] | preview | R[8:32]
+#
+# Writing a read record back verbatim shifts everything after byte 8 by one.
+# Proven on hardware, 7 Dec: it scrambled the daily alarms.
+#
+# Read layout, mapped from the Ollee app the same day:
+#   0 main alarm on        1 hourly chime on      2 snooze on
+#   3 hour  4 minute       5 days: bit1 Mon .. bit6 Sat, bit7 Sun
+#   6 alarm chime (0 Classic, 2 Westminster, 4 Wire, 15 Custom)
+#   7 snooze period, minutes
+#   8-10 hourly chime hours, bit n = hour n (bytes little-endian); 11 is ff
+#   12-31 five daily alarms of hour, minute, on, chime
+#   32 custom chime instrument
+ALARM_PREVIEW_AT = 8
+# The daily alarms as first read on 3 Dec, before any test touched them.
+DAILY_AS_FIRST_READ = bytes.fromhex("0700000c" "0b120006" "0b120008" "0b120007" "0b120005")
+DAYS = ["", "Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]
+
+
+def alarm_write_payload(read_record, preview=False):
+    """Turn a 33-byte 0x2B read into the 33-byte 0x25 write."""
+    r = bytes(read_record)
+    return r[0:8] + bytes([1 if preview else 0]) + r[8:32]
+
+
+def decode_alarms(r):
+    if len(r) < 33:
+        return [f"{len(r)} bytes: {hx(r)}"]
+    days = "".join(DAYS[b] for b in range(1, 8) if r[5] >> b & 1) or "none"
+    hours = int.from_bytes(r[8:11], "little")
+    on_hours = [h for h in range(24) if hours >> h & 1]
+    lines = [f"main alarm {r[3]:02d}:{r[4]:02d} {'ON' if r[0] else 'off'}, days {days}, "
+             f"chime {r[6]}, snooze {'on' if r[2] else 'off'} {r[7]} min",
+             f"hourly chime {'ON' if r[1] else 'off'}, hours {on_hours}",
+             f"custom chime instrument {r[32]}"]
+    for n in range(5):
+        h, m, on, chime = r[12 + 4 * n:16 + 4 * n]
+        lines.append(f"daily {n + 1}: {h:02d}:{m:02d} {'ON' if on else 'off'} chime {chime}")
+    return lines
+
+
+async def _write_verified(link, write_target, payload, read_target, check, attempts=3):
+    """Write, then re-read until check(reply) holds. The watch drops a write
+    now and then, most often the first one after the link has sat idle."""
+    got = None
+    for attempt in range(1, attempts + 1):
+        if attempt > 1:
+            print(f"  write attempt {attempt} ...")
+        await link.request(write_target, payload, 6.0)
+        for _ in range(5):
+            await asyncio.sleep(1.0)
+            got = await link.request(read_target, b"", 4.0)
+            if got is not None and check(bytes(got)):
+                return bytes(got), True
+    return (bytes(got) if got is not None else None), False
+
+
 async def test_alarm(address):
-    """0x25: is the read layout the write layout, and what is byte 8?"""
+    """0x25 with the right layout: plain write, preview, daily 5 nudge."""
     client, link = await _open(address)
     try:
         original = await link.request(T_ALARMS, b"", 4.0)
         if original is None or len(original) != 33:
             sys.exit("0x2B did not give 33 bytes, so no alarm is touched.")
         original = bytes(original)
-        print(f"Alarms now {hx(original)}")
+        for line in decode_alarms(original):
+            print("  " + line)
 
-        print("\na) Writing the alarms back exactly as read ...")
-        ack = await link.request(T_ALARM_WRITE, original, 4.0)
-        got, ok = await _read_until(link, T_ALARMS, original)
-        print(f"  ack {'yes' if ack is not None else 'no'}; unchanged: {_verdict(ok)}")
-        _ask("Did the watch play a sound just now? Type what you heard, or "
-             "Enter for nothing:")
+        print("\na) Write the alarms back unchanged, no preview ...")
+        got, ok = await _write_verified(link, T_ALARM_WRITE, alarm_write_payload(original),
+                                        T_ALARMS, lambda r: r[:32] == original[:32])
+        print(f"  unchanged: {_verdict(ok)}")
+        _ask("Did the watch make a sound? (expected: no) Type what, or Enter:")
 
-        print("\nb) Same, with byte 8 cleared (01 -> 00) ...")
-        cleared = original[:8] + b"\x00" + original[9:]
-        ack = await link.request(T_ALARM_WRITE, cleared, 4.0)
-        await asyncio.sleep(1.0)
-        back = await link.request(T_ALARMS, b"", 4.0)
-        print(f"  ack {'yes' if ack is not None else 'no'}; byte 8 reads back "
-              f"{back[8]:02x}" if back else "  no read back")
-        _ask("Did the watch play a sound this time? Type what you heard, or "
-             "Enter for nothing:")
+        print("\nb) Same, with preview on ...")
+        await link.request(T_ALARM_WRITE, alarm_write_payload(original, preview=True), 6.0)
+        _ask(f"Did the watch play its alarm chime ({original[6]})? Type yes / no / what:")
 
-        print("\nc) Ringtone preview: Alarm Chime set to Westminster (2), byte 8 = 01 ...")
-        preview = original[:6] + b"\x02" + original[7:8] + b"\x01" + original[9:]
-        await link.request(T_ALARM_WRITE, preview, 4.0)
-        _ask("Did the watch play Westminster? Type yes / no / what played:")
-
-        print("\nd) Daily alarm 5 (off): minute +1, then back ...")
+        print("\nc) Daily alarm 5 (off): minute +1, then back ...")
         nudged = bytearray(original)
         nudged[29] = (nudged[29] + 1) % 60
-        await link.request(T_ALARM_WRITE, bytes(nudged), 4.0)
-        got, ok = await _read_until(link, T_ALARMS, bytes(nudged))
+        got, ok = await _write_verified(link, T_ALARM_WRITE, alarm_write_payload(nudged),
+                                        T_ALARMS, lambda r: r[:32] == bytes(nudged[:32]))
         print(f"  daily 5 now {got[28]:02d}:{got[29]:02d}: {_verdict(ok)}" if got
               else "  no read back")
+        got, ok = await _write_verified(link, T_ALARM_WRITE, alarm_write_payload(original),
+                                        T_ALARMS, lambda r: r[:32] == original[:32])
+        print(f"  put back: {_verdict(ok)}")
+    finally:
+        await client.__aexit__(None, None, None)
 
-        print("\nPutting every alarm back as it was ...")
-        await link.request(T_ALARM_WRITE, original, 4.0)
-        got, ok = await _read_until(link, T_ALARMS, original)
-        print(f"  restored: {_verdict(ok)}")
-        if not ok:
-            print("  Check Alarms in the Ollee app and save them once.")
+
+async def test_rings(address):
+    """Play every ring number once, so each number gets its name."""
+    client, link = await _open(address)
+    try:
+        original = await link.request(T_ALARMS, b"", 4.0)
+        if original is None or len(original) != 33:
+            sys.exit("0x2B did not give 33 bytes, so no alarm is touched.")
+        original = bytes(original)
+        print("Each ring plays once. Type its name as the app lists it, or "
+              "'nothing', or 'same' if it repeats the previous one.")
+        for ring in range(16):
+            trial = bytearray(original)
+            trial[6] = ring
+            await link.request(T_ALARM_WRITE, alarm_write_payload(trial, preview=True), 6.0)
+            await asyncio.sleep(0.5)
+            _ask(f"Ring {ring}: which one played?")
+        got, ok = await _write_verified(link, T_ALARM_WRITE, alarm_write_payload(original),
+                                        T_ALARMS, lambda r: r[:32] == original[:32])
+        print(f"Alarm chime put back to {original[6]}: {_verdict(ok)}")
+    finally:
+        await client.__aexit__(None, None, None)
+
+
+async def cmd_repair(args):
+    """Undo what the 7 Dec write tests left: daily alarms, face 5, entry 9."""
+    client, link = await _open(args.address)
+    try:
+        print("\n1. Daily alarms")
+        now = await link.request(T_ALARMS, b"", 4.0)
+        if now is None or len(now) != 33:
+            print("  0x2B did not give 33 bytes; skipped.")
+        else:
+            now = bytes(now)
+            for line in decode_alarms(now):
+                print("  now   " + line)
+            fixed = now[:12] + DAILY_AS_FIRST_READ + now[32:]
+            if now[12:32] == DAILY_AS_FIRST_READ:
+                print("  Daily alarms already as first read. Nothing to do.")
+            else:
+                for line in decode_alarms(fixed)[3:]:
+                    print("  fixed " + line)
+                if _ask("Write the fixed daily alarms (main alarm and hourly "
+                        "chime unchanged)? [Y/n]") != "n":
+                    got, ok = await _write_verified(
+                        link, T_ALARM_WRITE, alarm_write_payload(fixed), T_ALARMS,
+                        lambda r: r[:32] == fixed[:32])
+                    print(f"  daily alarms: {_verdict(ok)}")
+
+        print("\n2. Hidden face")
+        faces = await link.request(T_FACES, b"", 4.0)
+        if faces is None or len(faces) % 6:
+            print("  0x37 did not answer cleanly; skipped.")
+        else:
+            faces = bytes(faces)
+            fixed = bytearray(faces)
+            for i in range(0, len(faces), 6):
+                if faces[i] == 5:
+                    fixed[i + 2] = 0
+            if bytes(fixed) == faces:
+                print("  Face ID 5 is showing. Nothing to do.")
+            else:
+                got, ok = await _write_verified(link, T_FACES_WRITE, bytes(fixed), T_FACES,
+                                                lambda r: r == bytes(fixed))
+                print(f"  face ID 5 shown again: {_verdict(ok)}")
+
+        print("\n3. Databank entry 9")
+        bank = await _read_databank(link)
+        if bank is None or len(bank) != DATABANK_COUNT * DATABANK_ENTRY:
+            print("  0x3C did not give 220 bytes; skipped.")
+        else:
+            text = databank_entries(bank)[8][1]
+            if text in ("TYPE 1", "TYPE 2", "TYPE 3", "COBWEBS", "SPIDERS"):
+                lo, hi = 8 * DATABANK_ENTRY, 9 * DATABANK_ENTRY
+                cleared = bank[:lo] + bytes(DATABANK_ENTRY) + bank[hi:]
+                ok = await _write_bank_until(link, cleared, cleared)
+                print(f"  entry 9 ({text!r}) cleared: {_verdict(ok)}")
+            else:
+                print(f"  entry 9 holds {text!r}, not a test entry. Left alone.")
     finally:
         await client.__aexit__(None, None, None)
 
@@ -715,23 +839,13 @@ async def test_time_display(address):
 
 
 async def test_faces(address):
-    """0x36: hide one stock face, look, show it again."""
+    """0x36: hide one stock face, you name it, show it again."""
     client, link = await _open(address)
     try:
         original = await link.request(T_FACES, b"", 4.0)
         if original is None or len(original) % 6:
             sys.exit("0x37 did not give whole 6-byte records, so nothing is touched.")
         original = bytes(original)
-        print(f"{len(original) // 6} faces in the list")
-
-        ack = await link.request(T_FACES_WRITE, original, 4.0)
-        got, ok = await _read_until(link, T_FACES, original)
-        print(f"Wrote the list back unchanged: ack {'yes' if ack is not None else 'no'}, "
-              f"{_verdict(ok)}")
-        if ack is None:
-            print("Not acknowledged, so nothing else is tried.")
-            return
-
         target = None
         for i in range(0, len(original), 6):
             ident, can_disable, disabled = original[i], original[i + 1], original[i + 2]
@@ -742,16 +856,17 @@ async def test_faces(address):
             print("No face that can be hidden is showing, so the toggle is skipped.")
             return
         ident = original[target]
+        _ask("First press M through ALL the faces once and remember the order. "
+             "Then press Enter:")
         hidden = bytearray(original)
         hidden[target + 2] = 1
-        await link.request(T_FACES_WRITE, bytes(hidden), 4.0)
-        got, ok = await _read_until(link, T_FACES, bytes(hidden))
+        got, ok = await _write_verified(link, T_FACES_WRITE, bytes(hidden), T_FACES,
+                                        lambda r: r == bytes(hidden))
         print(f"Face ID {ident} hidden: {_verdict(ok)}")
-        _ask(f"Press M through the faces: is one face missing that was there "
-             f"before (face ID {ident})? Say which, then press Enter to show it "
-             f"again:")
-        await link.request(T_FACES_WRITE, original, 4.0)
-        got, ok = await _read_until(link, T_FACES, original)
+        _ask(f"Press M through the faces again: which one is missing? (that is "
+             f"face ID {ident}) Type its name, then Enter to show it again:")
+        got, ok = await _write_verified(link, T_FACES_WRITE, original, T_FACES,
+                                        lambda r: r == original)
         print(f"Face list put back: {_verdict(ok)}")
     finally:
         await client.__aexit__(None, None, None)
@@ -859,7 +974,8 @@ async def test_databank(address, index=None):
 WRITE_TESTS = [
     ("Clock (0x23)", "sets the time a minute ahead, then right", test_time),
     ("Name tag (0x2F)", "shows COBWEB, then yours again", test_name),
-    ("Alarms (0x25)", "may play chimes; alarms put back after", test_alarm),
+    ("Alarms (0x25)", "write, preview, daily 5 nudge; put back", test_alarm),
+    ("Ring names (0x25)", "plays rings 0-15 one by one", test_rings),
     ("Time display (0x34)", "world time +1 h, then back", test_time_display),
     ("Face list (0x36)", "hides one stock face, then shows it", test_faces),
     ("Remote buttons (0x38)", "light on, jump to Clock", test_buttons),
@@ -2283,6 +2399,67 @@ async def cmd_session(args):
     print("Send that file back.")
 
 
+SESSION5_TESTS = [
+    ("Alarms (0x25)", "write, preview, daily 5 nudge; put back", test_alarm),
+    ("Ring names (0x25)", "plays rings 0-15 one by one", test_rings),
+    ("Face list (0x36)", "hides one stock face, you name it", test_faces),
+]
+
+
+async def cmd_session5(args):
+    """Repair first, then the retests and what session 4 did not reach."""
+    import datetime
+    _bleak()
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M")
+    path = os.path.expanduser(f"~/ollee-report5-{stamp}.txt")
+    screen = sys.stdout
+    report = open(path, "w")
+    sys.stdout = _Tee(screen, report)
+    results, observed = [], []
+    address = args.address
+    try:
+        print(f"Ollee session 5 report {stamp}, watch {address}")
+        print("Phone Bluetooth OFF and the Ollee app closed, except in the "
+              "settings rounds.")
+        await _stage("1. Repair", lambda: cmd_repair(argparse.Namespace(address=address)),
+                     results)
+
+        if _ask("2. Bluetooth keep-alive (not heart rate): 8 minutes, leave the "
+                "watch and the Deck alone. Run it? [Y/n]") != "n":
+            await _stage("2. Keep-alive", lambda: cmd_heartbeat(
+                argparse.Namespace(address=address, minutes=8.0)), results)
+            observed.append(("Keep-alive count on Forge A above 0",
+                             _ask("Press M to Forge A: is the number after "
+                                  "'hb' above 0? [y/n]")))
+
+        for n, (title, note, test) in enumerate(SESSION5_TESTS, start=3):
+            if _ask(f"{n}. {title}: {note}. Run it? [Y/n]") == "n":
+                continue
+            await _stage(f"{n}. {title}", lambda t=test: t(address), results)
+
+        if _ask("6. Settings rounds (needs the Ollee app). Run them? [Y/n]") != "n":
+            hunt = []
+
+            async def run_settings():
+                hunt.extend(await chime_hunt(address, SETTINGS_ROUNDS, "SETTINGS HUNT"))
+            await _stage("6. Settings rounds", run_settings, results)
+            for what, changes, hits in hunt:
+                observed.append((f"Setting: {what}"[:40], f"{len(changes)} change(s)"))
+
+        print("\n" + "=" * 60)
+        print("SUMMARY")
+        print("=" * 60)
+        for title, outcome in results:
+            print(f"  {title:<52} {outcome}")
+        for question, answer in observed:
+            print(f"  {question:<52} {answer or '(no answer)'}")
+    finally:
+        sys.stdout = screen
+        report.close()
+    print(f"\nReport saved: {path}")
+    print("Send that file back.")
+
+
 async def cmd_session4(args):
     """Everything still open: keep-alive, every write, chimes, settings."""
     import datetime
@@ -2673,11 +2850,19 @@ def main():
     p.add_argument("address")
     p.set_defaults(run=cmd_session2)
 
+    p = sub.add_parser("session5", help="repair, keep-alive, alarm/ring/face retests, settings")
+    p.add_argument("address")
+    p.set_defaults(run=cmd_session5)
+
     p = sub.add_parser("session4", help="keep-alive, every write test, chimes, settings")
     p.add_argument("address")
     p.add_argument("--chime-round", type=int, default=2, metavar="N",
                    help="start the chime rounds at round N (default 2)")
     p.set_defaults(run=cmd_session4)
+
+    p = sub.add_parser("repair", help="undo what the 7 Dec tests left (alarms, face 5, entry 9)")
+    p.add_argument("address")
+    p.set_defaults(run=cmd_repair)
 
     p = sub.add_parser("write-tests", help="every untested write, one by one")
     p.add_argument("address")

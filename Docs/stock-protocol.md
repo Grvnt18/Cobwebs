@@ -469,3 +469,55 @@ write, overwrite and clear-to-blank are the features.
 | `0x3B` databank | write, overwrite, types 1–3, clear | no, by design |
 
 Backlight tilt was turned off by hand for testing, not by the app.
+
+## Session 4 results (7 Dec, evening)
+
+**Alarms: the read and write layouts differ.** `0x25` takes the first 8 bytes
+of the `0x2B` read, then a **play-now byte**, then read bytes 8–31; the read's
+last byte (custom chime instrument) is not part of the write. Writing a read
+back verbatim shifted everything after byte 8 by one and scrambled the daily
+alarms (two of them ended up ON at 18:00). `repair` puts them back; the probe
+now encodes writes with `alarm_write_payload()`.
+
+The `0x2B` read, mapped from the Ollee app:
+
+| Byte | Meaning |
+| --- | --- |
+| 0 | main alarm on |
+| 1 | hourly chime on |
+| 2 | snooze on |
+| 3, 4 | main alarm hour, minute |
+| 5 | days: bit 1 Mon … bit 6 Sat, bit 7 Sun |
+| 6 | alarm chime: 0 Classic, 2 Westminster, 4 Wire, 15 Custom |
+| 7 | snooze period, minutes |
+| 8–10 | hourly chime hours, bit *n* = hour *n*, little-endian (`ff 1f 00` = 12 AM–12 PM) |
+| 11 | `ff` so far |
+| 12–31 | five daily alarms: hour, minute, on, chime |
+| 32 | custom chime instrument (2 → 7 when set to E. guitar) |
+
+**Play-now works:** byte 8 = 1 with chime 2 played Westminster. Any ring can be
+previewed; `test_rings` names them all.
+
+**Writes are sometimes dropped,** usually the first after the link has sat
+idle while the wearer looks at the watch. Every write is now verified by
+reading back and retried.
+
+| Write | Result |
+| --- | --- |
+| `0x34` time display | stores and reads back; the wearer saw no change on the watch |
+| `0x36` face list | stores and reads back; hiding face 5 worked, the restore was dropped (fixed by retry, `repair`) |
+| `0x38` remote button | go-to-Clock works; LIGHT did nothing (likely EL Bluetooth Safe Mode) |
+| `0x3A` weather | acknowledged, the Weather face shows **SYNC**: the guessed layout is wrong |
+| `0x42` | `[03]` → code 5: **takes a Forge slot** |
+| `0x43` | `[03]` → code 11: wants a longer payload |
+| `0x3B` databank | write and overwrite work |
+
+**Databank types change the first character.** Type 0 shows the text;
+type 1 showed `PEYPE 1`, type 2 `LEYPE 2`, type 3 `NEYPE 3` — the first
+letter is replaced by a type marker (P, L, N). The display shows six
+characters (`SPIDERS` → `SPIDER`).
+
+**Custom chime:** sending a new melody changed no readable byte; changing the
+instrument changed alarm byte 32. The melody upload command is still unknown,
+with `0x43` the best candidate; a capture of the app settles it, as it does
+the weather layout.
