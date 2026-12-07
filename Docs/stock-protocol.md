@@ -431,3 +431,20 @@ subcommand test exactly that.
   app: neither its text nor a note pattern showed in any reply.
 - Advertising: only two advertisements seen in 60 s on Linux, 4 s apart, so
   inconclusive.
+
+### Session 3 (7 Dec, afternoon)
+
+- **`0x3B` writes the whole 220-byte databank.** `COBWEBS` went into entry 9
+  and showed on the watch. The restore write got no reply the first time,
+  probably because the Databank was open on the watch; writes now retry and
+  the prompt says to leave the Databank first.
+- **Alarm byte 6 is the main Alarm Chime**: `02` Westminster → `00` Classic,
+  matching the app's list order (Classic, Breeze, Westminster, Retro, Wire…).
+  It was wrongly labelled snooze.
+- Alarm bytes 9–11 went from `00 00 ff` to `f0 ff ff` after the hourly chime
+  was changed in the app. Plausibly one bit per hour; the next rounds test it.
+- Changing the alarm chime in the app also cleared **Backlight tilt** (settings
+  byte 1, `0x01`). The app likely rewrites the whole settings block from its
+  own copy, so Cobwebs must always read-modify-write.
+- The history count went 1 → 0 when the app connected: the Ollee app pops the
+  queue too.

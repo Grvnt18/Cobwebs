@@ -228,15 +228,13 @@ def _alarm_label(offset):
     if offset == 5:
         return "main alarm days"
     if offset == 6:
-        return "main alarm snooze"
+        return "main Alarm Chime (0 Classic, 2 Westminster)"
     if offset == 7:
         return "main alarm period"
     if offset == 8:
-        return "unknown: main Alarm Chime? (01 = Classic?)"
-    if offset in (9, 10):
-        return "unknown: hourly chime start/end hour?"
-    if offset == 11:
-        return "unknown: hourly chime on/off?"
+        return "unknown (01 so far)"
+    if offset in (9, 10, 11):
+        return "hourly chime? 24 bits, one per hour?"
     if 12 <= offset < 32:
         slot, field = divmod(offset - 12, 4)
         return f"daily {slot + 1} " + ("hour", "minute", "enabled", "chime")[field]
@@ -247,6 +245,10 @@ SNAPSHOT_LABELS = {
     0x2B: _alarm_label,
     0x32: lambda o: f"settings bit byte {o}" if o < 4 else f"settings picker byte {o}",
 }
+
+def _setting_names(byte, mask):
+    """Mapped settings whose bit is in `mask` of settings byte `byte`."""
+    return [name for name, (b, m) in CONFIG_MAP.items() if b == byte and m & mask]
 
 
 def snapshot_targets():
@@ -259,7 +261,8 @@ async def take_snapshot(address):
     """Every safe read, with an empty payload. Nothing here writes."""
     BleakClient, _ = _bleak()
     shot = {}
-    print(f"Connecting to {address} ...")
+    print(f"Connecting to {address} ... (up to 30 s; if it waits longer, the "
+          "phone still holds the watch: turn phone Bluetooth off)")
     async with BleakClient(address, timeout=30.0) as client:
         link = Link(client, verbose=False)
         await link.start()
@@ -295,6 +298,12 @@ def diff_snapshots(before, after):
                     fx = "--" if x is None else f"{x:02x}"
                     fy = "--" if y is None else f"{y:02x}"
                     extra = f"  ({label(i)})" if label(i) else ""
+                    if target == 0x32 and i < 4 and x is not None and y is not None:
+                        names = _setting_names(i, x ^ y)
+                        if names:
+                            extra += "  = " + ", ".join(
+                                f"{n} {'on' if y & CONFIG_MAP[n][1] else 'off'}"
+                                for n in names)
                     bits = ""
                     if x is not None and y is not None:
                         bits = f"  bits {x:08b} -> {y:08b}"
@@ -379,9 +388,9 @@ def report_tone(shot, title):
 
 CHIME_ROUNDS = [
     "Alarms > Alarm > Sound > Alarm Chime ...: Classic -> Westminster",
-    "Alarms > Alarm > Sound > Hourly Chime: switch ON",
-    "Hourly Chime dial: drag the START handle to 6 AM",
-    "Hourly Chime dial: drag the END handle to 6 PM",
+    "Alarms > Alarm > Sound > Hourly Chime: flip the switch (on/off)",
+    "Hourly Chime dial: move the START handle ONE hour later",
+    "Hourly Chime dial: move the END handle ONE hour earlier",
     "Settings (gear) > Custom Alarm Chime: replace it with test tone 2 below, Send",
     "Settings (gear) > Custom Alarm Chime: change only the instrument (not Pluck)",
     "Alarm Chime ...: pick the custom chime, if the list has one",
@@ -414,16 +423,16 @@ SETTINGS_ROUNDS = [
 ]
 
 
-async def chime_hunt(address, rounds=None, title="CHIME HUNT"):
+async def chime_hunt(address, rounds=None, title="CHIME HUNT", start=1):
     """Guided rounds: change one thing in the app, see which bytes moved."""
-    rounds = list(rounds or CHIME_ROUNDS)
+    rounds = list(rounds or CHIME_ROUNDS)[start - 1:]
     found = []
     print("Taking the starting snapshot (reads only).")
     previous = await _snapshot_with_retry(address)
     if previous is None:
         return found
     report_tone(previous, "start")
-    number = 0
+    number = start - 1
     while True:
         number += 1
         suggestion = rounds.pop(0) if rounds else "anything else, or d to finish"
@@ -1641,15 +1650,53 @@ async def cmd_databank_test(args):
         print(f"\n0x3B writes the databank ({used[0]}).")
         if not args.yes:
             _ask(f"Open the Databank on the watch: entry {i + 1} should read "
-                 f"{args.text!r}. Press Enter to put it back:")
-        await link.request(T_DATABANK_WRITE, used[1](original[lo:hi]), 6.0)
+                 f"{args.text!r}. Then press M to LEAVE the Databank and press "
+                 "Enter here to put it back:")
+        if await _write_bank_until(link, used[1](original[lo:hi]), original):
+            print("Restored: the databank is exactly as it was.")
+        else:
+            print(f"Restore did not read back. Entry {i + 1} still holds "
+                  f"{args.text!r}. Clear it with:\n  ollee_probe.py databank-clear "
+                  f"<ADDRESS> --entry {i + 1} --expect {args.text}")
+
+
+async def _write_bank_until(link, payload, expected, attempts=3):
+    """Write and re-read until the bank matches; the watch sometimes drops one."""
+    for attempt in range(1, attempts + 1):
+        if attempt > 1:
+            print(f"  restore attempt {attempt} ...")
+        await link.request(T_DATABANK_WRITE, payload, 6.0)
         for _ in range(5):
             await asyncio.sleep(1.0)
-            got = await _read_databank(link)
-            if got == original:
-                print("Restored: the databank is exactly as it was.")
-                return
-        print(f"Restore did not read back cleanly. Check entry {i + 1} in the app.")
+            if await _read_databank(link) == expected:
+                return True
+    return False
+
+
+async def cmd_databank_clear(args):
+    """Empty one entry, only if it holds the expected text."""
+    BleakClient, _ = _bleak()
+    async with BleakClient(args.address, timeout=30.0) as client:
+        link = Link(client, verbose=False)
+        await link.start()
+        bank = await _read_databank(link)
+        if bank is None or len(bank) != DATABANK_COUNT * DATABANK_ENTRY:
+            sys.exit("Could not read a 220-byte databank, so nothing is written.")
+        i = args.entry - 1
+        now = databank_entries(bank)[i][1]
+        if not now:
+            print(f"Entry {args.entry} is already empty. Nothing to do.")
+            return
+        if now != args.expect:
+            sys.exit(f"Entry {args.entry} holds {now!r}, not {args.expect!r}. "
+                     "Not touched.")
+        lo, hi = i * DATABANK_ENTRY, (i + 1) * DATABANK_ENTRY
+        cleared = bank[:lo] + bytes(DATABANK_ENTRY) + bank[hi:]
+        if await _write_bank_until(link, cleared, cleared):
+            print(f"Entry {args.entry} cleared. Every other entry is unchanged.")
+        else:
+            print("The watch did not take the write. Make sure the Databank "
+                  "is not open on the watch, then try again.")
 
 
 async def _activity(link):
@@ -1932,16 +1979,20 @@ async def cmd_session3(args):
         print("Phone Bluetooth OFF and the Ollee app closed, except when a "
               "round asks for it.")
 
-        if _ask("1. Heartbeat test: about 8 minutes, leave the watch and the "
-                "Deck alone. Run it? [Y/n]") != "n":
+        if args.only_chimes:
+            pass
+        elif _ask("1. Heartbeat test: about 8 minutes, leave the watch and the "
+                  "Deck alone. Run it? [Y/n]") != "n":
             await _stage("1. Heartbeat vs the watchdog",
                          lambda: cmd_heartbeat(ns(minutes=8.0)), results)
             answers.append(("Forge A count went up (hb n)",
                             _ask("Look at Forge A: is the number after 'hb' "
                                  "above 0? [y/n]")))
 
-        if _ask("2. Databank write: puts COBWEBS in an empty entry, you check "
-                "it, then it is removed. Run it? [Y/n]") != "n":
+        if args.only_chimes:
+            pass
+        elif _ask("2. Databank write: puts COBWEBS in an empty entry, you check "
+                  "it, then it is removed. Run it? [Y/n]") != "n":
             await _stage("2. Databank write and restore",
                          lambda: cmd_databank_test(ns(text="COBWEBS", yes=False,
                                                       entry=None, overwrite=False)),
@@ -1953,7 +2004,7 @@ async def cmd_session3(args):
             hunt = []
 
             async def run_chimes():
-                hunt.extend(await chime_hunt(address))
+                hunt.extend(await chime_hunt(address, start=args.chime_round))
             await _stage("3. Chime hunt", run_chimes, results)
             for what, changes, hits in hunt:
                 answers.append((f"Chime: {what}"[:40],
@@ -2235,6 +2286,10 @@ def main():
 
     p = sub.add_parser("session3", help="heartbeat, databank write, chimes, settings")
     p.add_argument("address")
+    p.add_argument("--only-chimes", action="store_true",
+                   help="skip heartbeat and databank, go straight to the rounds")
+    p.add_argument("--chime-round", type=int, default=1, metavar="N",
+                   help="start the chime rounds at round N")
     p.set_defaults(run=cmd_session3)
 
     p = sub.add_parser("chime-hunt", help="change chimes in the app, see what moves (reads only)")
@@ -2259,6 +2314,12 @@ def main():
     p = sub.add_parser("databank", help="read the ten databank entries (read-only)")
     p.add_argument("address")
     p.set_defaults(run=cmd_databank)
+
+    p = sub.add_parser("databank-clear", help="empty one entry, if it holds the expected text")
+    p.add_argument("address")
+    p.add_argument("--entry", type=int, required=True, choices=range(1, 11), metavar="1-10")
+    p.add_argument("--expect", required=True, help="the text it must hold now")
+    p.set_defaults(run=cmd_databank_clear)
 
     p = sub.add_parser("databank-test", help="write entry 10, check it, put it back")
     p.add_argument("address")
