@@ -766,8 +766,8 @@ async def cmd_repair(args):
             else:
                 for line in decode_alarms(fixed)[3:]:
                     print("  fixed " + line)
-                if _ask("Write the fixed daily alarms (main alarm and hourly "
-                        "chime unchanged)? [Y/n]") != "n":
+                if _ask("Overwrite the daily alarms above with these 3 Dec "
+                        "values? Only if you have NOT fixed them in the app. [y/N]") == "y":
                     got, ok = await _write_verified(
                         link, T_ALARM_WRITE, alarm_write_payload(fixed), T_ALARMS,
                         lambda r: r[:32] == fixed[:32])
@@ -2421,8 +2421,10 @@ async def cmd_session5(args):
         print(f"Ollee session 5 report {stamp}, watch {address}")
         print("Phone Bluetooth OFF and the Ollee app closed, except in the "
               "settings rounds.")
-        await _stage("1. Repair", lambda: cmd_repair(argparse.Namespace(address=address)),
-                     results)
+        print("Session 5 tests leave your alarms, rings and faces as they find them.")
+        if args.repair:
+            await _stage("1. Repair", lambda: cmd_repair(argparse.Namespace(address=address)),
+                         results)
 
         if _ask("2. Bluetooth keep-alive (not heart rate): 8 minutes, leave the "
                 "watch and the Deck alone. Run it? [Y/n]") != "n":
@@ -2850,8 +2852,10 @@ def main():
     p.add_argument("address")
     p.set_defaults(run=cmd_session2)
 
-    p = sub.add_parser("session5", help="repair, keep-alive, alarm/ring/face retests, settings")
+    p = sub.add_parser("session5", help="keep-alive, alarm/ring/face retests, settings")
     p.add_argument("address")
+    p.add_argument("--repair", action="store_true",
+                   help="run the 7 Dec repair first (not needed if the app fixed things)")
     p.set_defaults(run=cmd_session5)
 
     p = sub.add_parser("session4", help="keep-alive, every write test, chimes, settings")
