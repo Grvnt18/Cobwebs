@@ -1,9 +1,10 @@
-// swift-tools-version:5.5
+// swift-tools-version:5.7
 import PackageDescription
 
 let package = Package(
     name: "Cobwebs",
-    platforms: [.iOS(.v15), .macOS(.v12)],
+    // Matches the app (project.yml): App Intents need iOS 16 and macOS 13.
+    platforms: [.iOS(.v16), .macOS(.v13)],
     products: [
         .library(name: "OlleeProtocol", targets: ["OlleeProtocol"]),
         // App Intents, so Shortcuts automations can push notifications.

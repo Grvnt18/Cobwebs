@@ -9,6 +9,7 @@ on:
     paths:
       - "App/**"
       - "project.yml"
+      - "Package.swift"
       - "Sources/OlleeBluetooth/**"
       - "Sources/CobwebsIntents/**"
   workflow_dispatch:
