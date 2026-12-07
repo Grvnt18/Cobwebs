@@ -443,8 +443,29 @@ subcommand test exactly that.
   It was wrongly labelled snooze.
 - Alarm bytes 9–11 went from `00 00 ff` to `f0 ff ff` after the hourly chime
   was changed in the app. Plausibly one bit per hour; the next rounds test it.
-- Changing the alarm chime in the app also cleared **Backlight tilt** (settings
-  byte 1, `0x01`). The app likely rewrites the whole settings block from its
-  own copy, so Cobwebs must always read-modify-write.
+- Backlight tilt (settings byte 1, `0x01`) went off in the same window; that was
+  done by hand for testing, so it says nothing about the app. Cobwebs still
+  reads, modifies and writes the whole block.
 - The history count went 1 → 0 when the app connected: the Ollee app pops the
   queue too.
+
+## Write map
+
+`session4` (and `write-tests`) exercise every write not yet proven on
+hardware. Each reads first, writes, reads back, and asks what the watch
+showed. The wearer's own settings are put back; the databank is not, since
+write, overwrite and clear-to-blank are the features.
+
+| Target | Test | Restored |
+| --- | --- | --- |
+| `0x23` set time | a minute ahead, then right; three candidate layouts | set right |
+| `0x2F` name tag | `COBWEB`, then the original | yes |
+| `0x25` alarms | unchanged; byte 8 cleared; Westminster preview; daily 5 minute +1 | yes |
+| `0x34` time display | world time +1 h | yes |
+| `0x36` face list | unchanged, then one stock face hidden | yes |
+| `0x38` remote button | LIGHT, then go to Clock | n/a |
+| `0x3A` weather | a five-day forecast, layout guessed | n/a |
+| `0x42`, `0x43` | slot byte `03`: code 5 would mean they take a Forge slot | n/a |
+| `0x3B` databank | write, overwrite, types 1–3, clear | no, by design |
+
+Backlight tilt was turned off by hand for testing, not by the app.

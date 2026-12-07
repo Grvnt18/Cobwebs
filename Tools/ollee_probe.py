@@ -419,6 +419,8 @@ SETTINGS_ROUNDS = [
     "Device Settings > Backlight brightness: change it",
     "Device Settings > Power profile: change it",
     "Timer tab: change the timer length",
+    "Settings > Activity and Health: change pulsometer beats",
+    "Settings > Time: change any one setting there",
     "Device Settings: any other setting with a list or a number",
 ]
 
@@ -511,6 +513,367 @@ async def cmd_chime_hunt(args):
             sys.stdout = screen
     print(f"\nReport saved: {path}")
     print("Send that file back.")
+
+
+
+# ------------------------------------------------------------- write map
+#
+# One test per write command not yet proven on hardware. Each reads first,
+# writes, reads back, and asks what the watch showed. Settings that belong to
+# the wearer (name tag, alarms, time display, face list) are put back after.
+# The databank is not restored: write, overwrite and clear are the features.
+
+T_SET_TIME = 0x23
+T_NAME_WRITE = 0x2F
+T_ALARM_WRITE = 0x25
+T_TIMEDISPLAY_READ = 0x35
+T_TIMEDISPLAY_WRITE = 0x34
+T_FACES_WRITE = 0x36
+T_REMOTE = 0x38
+T_WEATHER = 0x3A
+
+
+async def _open(address):
+    BleakClient, _ = _bleak()
+    client = BleakClient(address, timeout=30.0)
+    await client.__aenter__()
+    link = Link(client, verbose=False)
+    await link.start()
+    return client, link
+
+
+async def _read_until(link, target, want, tries=5):
+    """Re-read until it equals `want`; the watch can lag a write by a moment."""
+    got = None
+    for _ in range(tries):
+        await asyncio.sleep(1.0)
+        got = await link.request(target, b"", 4.0)
+        if got is not None and bytes(got) == want:
+            return bytes(got), True
+    return (bytes(got) if got is not None else None), False
+
+
+def _verdict(ok):
+    return "OK" if ok else "MISMATCH"
+
+
+async def test_time(address):
+    """0x23: set the clock one minute ahead, check, then set it right."""
+    import time as _time
+    client, link = await _open(address)
+    try:
+        now = await link.request(T_TIME, b"", 4.0)
+        if now is None or len(now) < 8:
+            sys.exit("0x24 did not answer, so the clock is not touched.")
+        local = int.from_bytes(now[0:4], "little")
+        offset = int.from_bytes(now[4:8], "little", signed=True)
+        utc = _time.time()
+        drift = local - (utc + offset)
+        print(f"Watch clock vs this Deck: {drift:+.1f} s (offset {offset / 3600:+.2f} h)")
+
+        def layouts(when):
+            ms = int((when % 1) * 1000)
+            whole = int(when)
+            return [
+                ("UTC u32, offset i32, ms u16", whole.to_bytes(4, "little")
+                 + offset.to_bytes(4, "little", signed=True) + ms.to_bytes(2, "little")),
+                ("UTC u32, offset i32, ms u32", whole.to_bytes(4, "little")
+                 + offset.to_bytes(4, "little", signed=True) + ms.to_bytes(4, "little")),
+                ("UTC u32, offset i32", whole.to_bytes(4, "little")
+                 + offset.to_bytes(4, "little", signed=True)),
+            ]
+
+        found = None
+        for label, _payload in layouts(_time.time() + 60):
+            payload = dict(layouts(_time.time() + 60))[label]
+            print(f"\nTrying {label}, one minute ahead ...")
+            ack = await link.request(T_SET_TIME, payload, 4.0)
+            await asyncio.sleep(1.0)
+            back = await link.request(T_TIME, b"", 4.0)
+            if back is None or len(back) < 8:
+                continue
+            ahead = int.from_bytes(back[0:4], "little") - (_time.time() + offset)
+            print(f"  ack {'yes' if ack is not None else 'no'}; watch now {ahead:+.0f} s")
+            if 50 <= ahead <= 70:
+                found = label
+                break
+            if ack is not None:
+                print("  acknowledged but the clock did not move a minute")
+        if found is None:
+            print("\nNo layout moved the clock. Re-sync the time with the Ollee app.")
+            return
+        print(f"\n0x23 sets the clock ({found}). Setting it right ...")
+        await link.request(T_SET_TIME, dict(layouts(_time.time()))[found], 4.0)
+        await asyncio.sleep(1.0)
+        back = await link.request(T_TIME, b"", 4.0)
+        error = int.from_bytes(back[0:4], "little") - (_time.time() + offset)
+        print(f"Clock now {error:+.1f} s from this Deck.")
+    finally:
+        await client.__aexit__(None, None, None)
+
+
+async def test_name(address):
+    """0x2F: write COBWEB to the name tag, look, put the old one back."""
+    client, link = await _open(address)
+    try:
+        original = await link.request(T_NAME_READ, b"", 4.0)
+        if original is None or len(original) != 6:
+            sys.exit("0x2E did not give 6 bytes, so the name tag is not touched.")
+        original = bytes(original)
+        print(f"Name tag now {original.decode('ascii', 'replace')!r}")
+        await link.request(T_NAME_WRITE, b"COBWEB", 4.0)
+        got, ok = await _read_until(link, T_NAME_READ, b"COBWEB")
+        print(f"Wrote 'COBWEB', read back {got!r}: {_verdict(ok)}")
+        _ask("Find the name tag on the watch: does it say COBWEB? Then press "
+             "Enter to put yours back:")
+        await link.request(T_NAME_WRITE, original, 4.0)
+        got, ok = await _read_until(link, T_NAME_READ, original)
+        print(f"Put back {original!r}: {_verdict(ok)}")
+    finally:
+        await client.__aexit__(None, None, None)
+
+
+async def test_alarm(address):
+    """0x25: is the read layout the write layout, and what is byte 8?"""
+    client, link = await _open(address)
+    try:
+        original = await link.request(T_ALARMS, b"", 4.0)
+        if original is None or len(original) != 33:
+            sys.exit("0x2B did not give 33 bytes, so no alarm is touched.")
+        original = bytes(original)
+        print(f"Alarms now {hx(original)}")
+
+        print("\na) Writing the alarms back exactly as read ...")
+        ack = await link.request(T_ALARM_WRITE, original, 4.0)
+        got, ok = await _read_until(link, T_ALARMS, original)
+        print(f"  ack {'yes' if ack is not None else 'no'}; unchanged: {_verdict(ok)}")
+        _ask("Did the watch play a sound just now? Type what you heard, or "
+             "Enter for nothing:")
+
+        print("\nb) Same, with byte 8 cleared (01 -> 00) ...")
+        cleared = original[:8] + b"\x00" + original[9:]
+        ack = await link.request(T_ALARM_WRITE, cleared, 4.0)
+        await asyncio.sleep(1.0)
+        back = await link.request(T_ALARMS, b"", 4.0)
+        print(f"  ack {'yes' if ack is not None else 'no'}; byte 8 reads back "
+              f"{back[8]:02x}" if back else "  no read back")
+        _ask("Did the watch play a sound this time? Type what you heard, or "
+             "Enter for nothing:")
+
+        print("\nc) Ringtone preview: Alarm Chime set to Westminster (2), byte 8 = 01 ...")
+        preview = original[:6] + b"\x02" + original[7:8] + b"\x01" + original[9:]
+        await link.request(T_ALARM_WRITE, preview, 4.0)
+        _ask("Did the watch play Westminster? Type yes / no / what played:")
+
+        print("\nd) Daily alarm 5 (off): minute +1, then back ...")
+        nudged = bytearray(original)
+        nudged[29] = (nudged[29] + 1) % 60
+        await link.request(T_ALARM_WRITE, bytes(nudged), 4.0)
+        got, ok = await _read_until(link, T_ALARMS, bytes(nudged))
+        print(f"  daily 5 now {got[28]:02d}:{got[29]:02d}: {_verdict(ok)}" if got
+              else "  no read back")
+
+        print("\nPutting every alarm back as it was ...")
+        await link.request(T_ALARM_WRITE, original, 4.0)
+        got, ok = await _read_until(link, T_ALARMS, original)
+        print(f"  restored: {_verdict(ok)}")
+        if not ok:
+            print("  Check Alarms in the Ollee app and save them once.")
+    finally:
+        await client.__aexit__(None, None, None)
+
+
+async def test_time_display(address):
+    """0x34: world time offset +1 h, look, put it back."""
+    client, link = await _open(address)
+    try:
+        original = await link.request(T_TIMEDISPLAY_READ, b"", 4.0)
+        if original is None or len(original) != 18:
+            sys.exit("0x35 did not give 18 bytes, so nothing is touched.")
+        original = bytes(original)
+        offset = int.from_bytes(original[0:4], "big", signed=True)
+        print(f"World time offset now {offset / 3600:+.1f} h, weekdays "
+              f"{original[4:].decode('ascii', 'replace')!r}")
+
+        ack = await link.request(T_TIMEDISPLAY_WRITE, original, 4.0)
+        got, ok = await _read_until(link, T_TIMEDISPLAY_READ, original)
+        print(f"Wrote it back unchanged: ack {'yes' if ack is not None else 'no'}, "
+              f"{_verdict(ok)}")
+
+        moved = (offset + 3600).to_bytes(4, "big", signed=True) + original[4:]
+        await link.request(T_TIMEDISPLAY_WRITE, moved, 4.0)
+        got, ok = await _read_until(link, T_TIMEDISPLAY_READ, moved)
+        print(f"World time {offset / 3600:+.1f} h -> {(offset + 3600) / 3600:+.1f} h: "
+              f"{_verdict(ok)}")
+        _ask("Open the World Time / dual time face: is it one hour later than "
+             "before? Then press Enter to put it back:")
+        await link.request(T_TIMEDISPLAY_WRITE, original, 4.0)
+        got, ok = await _read_until(link, T_TIMEDISPLAY_READ, original)
+        print(f"Put back: {_verdict(ok)}")
+    finally:
+        await client.__aexit__(None, None, None)
+
+
+async def test_faces(address):
+    """0x36: hide one stock face, look, show it again."""
+    client, link = await _open(address)
+    try:
+        original = await link.request(T_FACES, b"", 4.0)
+        if original is None or len(original) % 6:
+            sys.exit("0x37 did not give whole 6-byte records, so nothing is touched.")
+        original = bytes(original)
+        print(f"{len(original) // 6} faces in the list")
+
+        ack = await link.request(T_FACES_WRITE, original, 4.0)
+        got, ok = await _read_until(link, T_FACES, original)
+        print(f"Wrote the list back unchanged: ack {'yes' if ack is not None else 'no'}, "
+              f"{_verdict(ok)}")
+        if ack is None:
+            print("Not acknowledged, so nothing else is tried.")
+            return
+
+        target = None
+        for i in range(0, len(original), 6):
+            ident, can_disable, disabled = original[i], original[i + 1], original[i + 2]
+            if can_disable and not disabled and ident not in (4, 20, 21):
+                target = i
+                break
+        if target is None:
+            print("No face that can be hidden is showing, so the toggle is skipped.")
+            return
+        ident = original[target]
+        hidden = bytearray(original)
+        hidden[target + 2] = 1
+        await link.request(T_FACES_WRITE, bytes(hidden), 4.0)
+        got, ok = await _read_until(link, T_FACES, bytes(hidden))
+        print(f"Face ID {ident} hidden: {_verdict(ok)}")
+        _ask(f"Press M through the faces: is one face missing that was there "
+             f"before (face ID {ident})? Say which, then press Enter to show it "
+             f"again:")
+        await link.request(T_FACES_WRITE, original, 4.0)
+        got, ok = await _read_until(link, T_FACES, original)
+        print(f"Face list put back: {_verdict(ok)}")
+    finally:
+        await client.__aexit__(None, None, None)
+
+
+async def test_buttons(address):
+    """0x38: remote LIGHT, and remote 'go to Clock'."""
+    client, link = await _open(address)
+    try:
+        for label, payload, question in (
+                ("LIGHT", b"\x00\x00\x01", "Did the light come on?"),
+                ("go to Clock", b"\x00\x03\x00",
+                 "First press M to leave the Clock face. Ready? Press Enter."),
+        ):
+            if label == "go to Clock":
+                _ask(question)
+                question = "Did the watch jump back to the Clock face?"
+            ack = await link.request(T_REMOTE, payload, 4.0)
+            print(f"{label}: ack {'yes' if ack is not None else 'no'}")
+            _ask(f"{question} [y/n]")
+    finally:
+        await client.__aexit__(None, None, None)
+
+
+async def test_weather(address):
+    """0x3A: send an unmistakable five-day forecast. Display data only."""
+    import datetime
+    client, link = await _open(address)
+    try:
+        today = datetime.date.today()
+        records = b""
+        for n in range(5):
+            day = today + datetime.timedelta(days=n)
+            high, low, uv, condition = 12 + n, 3 - n, 5, 1 + n
+            records += bytes([day.day, day.month, high & 0xFF, low & 0xFF,
+                              (uv << 4) | condition, 0, 0, 0])
+        payload = bytes([5]) + records
+        print(f"Forecast: highs 12..16 C, lows 3..-1 C, UV 5, {len(payload)} bytes "
+              "(layout is a guess from the research)")
+        ack = await link.request(T_WEATHER, payload, 4.0)
+        print(f"ack {'yes' if ack is not None else 'no'}")
+        _ask("Open the Weather face: what does it show? (e.g. 12 / 3, or "
+             "garbage, or no change):")
+    finally:
+        await client.__aexit__(None, None, None)
+
+
+async def test_unknown(address):
+    """0x42, 0x43: one invalid slot number. Code 5 means they take a slot."""
+    client, link = await _open(address)
+    try:
+        for target in (0x42, 0x43):
+            reply = await link.request(target, b"\x03", 4.0)
+            if reply is not None:
+                print(f"0x{target:02X} [03]: accepted, reply {hx(reply) or '(empty)'}")
+            else:
+                code = link.last_error
+                meaning = {5: "out of range: it takes a Forge slot",
+                           11: "still wants a different payload"}.get(code, "")
+                print(f"0x{target:02X} [03]: code {code} {meaning}")
+        _ask("Did anything change on the watch? Describe, or Enter for no:")
+    finally:
+        await client.__aexit__(None, None, None)
+
+
+async def _databank_write(link, bank, index, kind, text):
+    lo, hi = index * DATABANK_ENTRY, (index + 1) * DATABANK_ENTRY
+    entry = databank_entry_bytes(kind, text) if text else bytes(DATABANK_ENTRY)
+    new = bank[:lo] + entry + bank[hi:]
+    ok = await _write_bank_until(link, new, new)
+    return new, ok
+
+
+async def test_databank(address, index=None):
+    """0x3B: write, overwrite, other entry types, then clear. No restore."""
+    client, link = await _open(address)
+    try:
+        bank = await _read_databank(link)
+        if bank is None or len(bank) != DATABANK_COUNT * DATABANK_ENTRY:
+            sys.exit("Could not read a 220-byte databank, so nothing is written.")
+        entries = databank_entries(bank)
+        if index is None:
+            free = [i for i in range(DATABANK_COUNT) if not entries[i][1]]
+            if not free:
+                sys.exit("Every entry is in use. Clear one in the app first.")
+            index = free[-1]
+        n = index + 1
+        print(f"Using entry {n} (empty). Make sure the Databank is NOT open on "
+              "the watch while writing.")
+        steps = [(0, "COBWEBS", "write"), (0, "SPIDERS", "overwrite"),
+                 (1, "TYPE 1", "type 1"), (2, "TYPE 2", "type 2"),
+                 (3, "TYPE 3", "type 3")]
+        for kind, text, label in steps:
+            bank, ok = await _databank_write(link, bank, index, kind, text)
+            print(f"{label:<10} entry {n} = type {kind} {text!r}: {_verdict(ok)}")
+            _ask(f"Open the Databank, look at entry {n}, press M to leave it. "
+                 "What does it show? (Enter if exactly the text):")
+        bank, ok = await _databank_write(link, bank, index, 0, "")
+        print(f"clear      entry {n} back to blank: {_verdict(ok)}")
+        _ask(f"Is entry {n} blank / gone on the watch? [y/n]")
+    finally:
+        await client.__aexit__(None, None, None)
+
+
+WRITE_TESTS = [
+    ("Clock (0x23)", "sets the time a minute ahead, then right", test_time),
+    ("Name tag (0x2F)", "shows COBWEB, then yours again", test_name),
+    ("Alarms (0x25)", "may play chimes; alarms put back after", test_alarm),
+    ("Time display (0x34)", "world time +1 h, then back", test_time_display),
+    ("Face list (0x36)", "hides one stock face, then shows it", test_faces),
+    ("Remote buttons (0x38)", "light on, jump to Clock", test_buttons),
+    ("Weather (0x3A)", "sends a made-up forecast", test_weather),
+    ("Unknown 0x42 / 0x43", "one invalid slot number", test_unknown),
+    ("Databank (0x3B)", "write, overwrite, types, clear", lambda a: test_databank(a)),
+]
+
+
+async def cmd_write_tests(args):
+    for title, note, test in WRITE_TESTS:
+        if _ask(f"{title}: {note}. Run it? [Y/n]") == "n":
+            continue
+        await _stage(title, lambda t=test: t(args.address), [])
 
 
 # ------------------------------------------------------------- subcommands
@@ -1600,64 +1963,8 @@ def _pick_databank_entry(entries, wanted, overwrite):
 
 
 async def cmd_databank_test(args):
-    """Write one entry, let you look at the watch, then put it back.
-
-    Uses the last empty entry unless told otherwise, so nothing of yours is
-    touched. 0x3C reads the whole bank, so 0x3B probably writes the whole bank;
-    if the watch refuses that, a single-entry form is tried instead.
-    """
-    BleakClient, _ = _bleak()
-    async with BleakClient(args.address, timeout=30.0) as client:
-        link = Link(client, verbose=False)
-        await link.start()
-        original = await _read_databank(link)
-        if original is None or len(original) != DATABANK_COUNT * DATABANK_ENTRY:
-            sys.exit("Could not read a 220-byte databank, so nothing is written.")
-        i = _pick_databank_entry(databank_entries(original),
-                                 getattr(args, "entry", None),
-                                 getattr(args, "overwrite", False))
-        lo, hi = i * DATABANK_ENTRY, (i + 1) * DATABANK_ENTRY
-        print(f"Testing with entry {i + 1}"
-              + (f" (borrowing {databank_entries(original)[i][1]!r})"
-                 if databank_entries(original)[i][1] else " (empty)"))
-
-        entry = databank_entry_bytes(0, args.text)
-        forms = [("whole bank, 220 bytes",
-                  lambda e: original[:lo] + e + original[hi:]),
-                 ("one entry, index then 22 bytes", lambda e: bytes([i]) + e)]
-
-        used = None
-        for label, build in forms:
-            print(f"\nTrying {label} ...")
-            reply = await link.request(T_DATABANK_WRITE, build(entry), 6.0)
-            got = None
-            for _ in range(5):
-                await asyncio.sleep(1.0)
-                got = await _read_databank(link)
-                if got is not None and databank_entries(got)[i][1] == args.text:
-                    break
-            now = databank_entries(got)[i][1] if got else None
-            print(f"  ack {'yes' if reply is not None else 'no'}; "
-                  f"entry {i + 1} now reads {now!r}")
-            if now == args.text:
-                used = (label, build)
-                break
-        if used is None:
-            print("\nNeither form wrote the entry. 0x3B is not a plain databank "
-                  "write, or wants a different layout.")
-            return
-
-        print(f"\n0x3B writes the databank ({used[0]}).")
-        if not args.yes:
-            _ask(f"Open the Databank on the watch: entry {i + 1} should read "
-                 f"{args.text!r}. Then press M to LEAVE the Databank and press "
-                 "Enter here to put it back:")
-        if await _write_bank_until(link, used[1](original[lo:hi]), original):
-            print("Restored: the databank is exactly as it was.")
-        else:
-            print(f"Restore did not read back. Entry {i + 1} still holds "
-                  f"{args.text!r}. Clear it with:\n  ollee_probe.py databank-clear "
-                  f"<ADDRESS> --entry {i + 1} --expect {args.text}")
+    """Write, overwrite, try other entry types, then clear. No restore."""
+    await test_databank(args.address, None if args.entry is None else args.entry - 1)
 
 
 async def _write_bank_until(link, payload, expected, attempts=3):
@@ -1671,6 +1978,24 @@ async def _write_bank_until(link, payload, expected, attempts=3):
             if await _read_databank(link) == expected:
                 return True
     return False
+
+
+async def cmd_databank_set(args):
+    """Write or overwrite one entry. Nothing is restored afterwards."""
+    if len(args.text) > 20:
+        sys.exit("Up to 20 characters.")
+    client, link = await _open(args.address)
+    try:
+        bank = await _read_databank(link)
+        if bank is None or len(bank) != DATABANK_COUNT * DATABANK_ENTRY:
+            sys.exit("Could not read a 220-byte databank, so nothing is written.")
+        before = databank_entries(bank)[args.entry - 1][1]
+        _, ok = await _databank_write(link, bank, args.entry - 1, args.type, args.text)
+        print(f"Entry {args.entry}: {before!r} -> {args.text!r}  {_verdict(ok)}")
+        if not ok:
+            print("Make sure the Databank is not open on the watch, then try again.")
+    finally:
+        await client.__aexit__(None, None, None)
 
 
 async def cmd_databank_clear(args):
@@ -1687,7 +2012,7 @@ async def cmd_databank_clear(args):
         if not now:
             print(f"Entry {args.entry} is already empty. Nothing to do.")
             return
-        if now != args.expect:
+        if args.expect is not None and now != args.expect:
             sys.exit(f"Entry {args.entry} holds {now!r}, not {args.expect!r}. "
                      "Not touched.")
         lo, hi = i * DATABANK_ENTRY, (i + 1) * DATABANK_ENTRY
@@ -1774,7 +2099,8 @@ async def cmd_heartbeat(args):
     BleakClient, _ = _bleak()
     loop = asyncio.get_event_loop()
     beats = []
-    print("Needs Faces/Heartbeat.js installed. We send nothing; the watch sends")
+    print("Keep-alive test (Bluetooth link, not heart rate). Needs "
+          "Faces/Heartbeat.js\nin a Forge slot. We send nothing; the watch sends")
     print(f"'hb' every two minutes. Watching up to {args.minutes:.0f} minutes.\n")
     async with BleakClient(args.address, timeout=30.0) as client:
         start = loop.time()
@@ -1953,6 +2279,69 @@ async def cmd_session(args):
         sys.stdout = screen
         report.close()
 
+    print(f"\nReport saved: {path}")
+    print("Send that file back.")
+
+
+async def cmd_session4(args):
+    """Everything still open: keep-alive, every write, chimes, settings."""
+    import datetime
+    _bleak()
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M")
+    path = os.path.expanduser(f"~/ollee-report4-{stamp}.txt")
+    screen = sys.stdout
+    report = open(path, "w")
+    sys.stdout = _Tee(screen, report)
+    results, observed = [], []
+    address = args.address
+    try:
+        print(f"Ollee session 4 report {stamp}, watch {address}")
+        print("Phone Bluetooth OFF and the Ollee app closed, except when a "
+              "round asks for it.")
+
+        if _ask("PART 1. Bluetooth keep-alive (not heart rate): 8 minutes, "
+                "leave the watch and the Deck alone. Run it? [Y/n]") != "n":
+            await _stage("1. Keep-alive", lambda: cmd_heartbeat(
+                argparse.Namespace(address=address, minutes=8.0)), results)
+            observed.append(("Keep-alive count on Forge A above 0",
+                             _ask("Press M to Forge A: is the number after "
+                                  "'hb' above 0? [y/n]")))
+
+        print("\nPART 2. Write tests: each reads, writes, reads back.")
+        for n, (title, note, test) in enumerate(WRITE_TESTS, start=1):
+            if _ask(f"2.{n} {title}: {note}. Run it? [Y/n]") == "n":
+                continue
+            await _stage(f"2.{n} {title}", lambda t=test: t(address), results)
+
+        if _ask("PART 3. Chime rounds (needs the Ollee app). Run them? [Y/n]") != "n":
+            hunt = []
+
+            async def run_chimes():
+                hunt.extend(await chime_hunt(address, start=args.chime_round))
+            await _stage("3. Chime rounds", run_chimes, results)
+            for what, changes, hits in hunt:
+                observed.append((f"Chime: {what}"[:40],
+                                 f"{len(changes)} change(s)" + (" + melody" if hits else "")))
+
+        if _ask("PART 4. Settings rounds (needs the Ollee app). Run them? [Y/n]") != "n":
+            hunt = []
+
+            async def run_settings():
+                hunt.extend(await chime_hunt(address, SETTINGS_ROUNDS, "SETTINGS HUNT"))
+            await _stage("4. Settings rounds", run_settings, results)
+            for what, changes, hits in hunt:
+                observed.append((f"Setting: {what}"[:40], f"{len(changes)} change(s)"))
+
+        print("\n" + "=" * 60)
+        print("SUMMARY")
+        print("=" * 60)
+        for title, outcome in results:
+            print(f"  {title:<52} {outcome}")
+        for question, answer in observed:
+            print(f"  {question:<52} {answer or '(no answer)'}")
+    finally:
+        sys.stdout = screen
+        report.close()
     print(f"\nReport saved: {path}")
     print("Send that file back.")
 
@@ -2284,6 +2673,16 @@ def main():
     p.add_argument("address")
     p.set_defaults(run=cmd_session2)
 
+    p = sub.add_parser("session4", help="keep-alive, every write test, chimes, settings")
+    p.add_argument("address")
+    p.add_argument("--chime-round", type=int, default=2, metavar="N",
+                   help="start the chime rounds at round N (default 2)")
+    p.set_defaults(run=cmd_session4)
+
+    p = sub.add_parser("write-tests", help="every untested write, one by one")
+    p.add_argument("address")
+    p.set_defaults(run=cmd_write_tests)
+
     p = sub.add_parser("session3", help="heartbeat, databank write, chimes, settings")
     p.add_argument("address")
     p.add_argument("--only-chimes", action="store_true",
@@ -2315,20 +2714,24 @@ def main():
     p.add_argument("address")
     p.set_defaults(run=cmd_databank)
 
-    p = sub.add_parser("databank-clear", help="empty one entry, if it holds the expected text")
+    p = sub.add_parser("databank-clear", help="return one entry to blank")
     p.add_argument("address")
     p.add_argument("--entry", type=int, required=True, choices=range(1, 11), metavar="1-10")
-    p.add_argument("--expect", required=True, help="the text it must hold now")
+    p.add_argument("--expect", default=None,
+                   help="only clear if it holds exactly this text")
     p.set_defaults(run=cmd_databank_clear)
 
-    p = sub.add_parser("databank-test", help="write entry 10, check it, put it back")
+    p = sub.add_parser("databank-set", help="write or overwrite one entry")
     p.add_argument("address")
-    p.add_argument("--text", default="COBWEBS")
+    p.add_argument("--entry", type=int, required=True, choices=range(1, 11), metavar="1-10")
+    p.add_argument("--text", required=True, help="up to 20 characters")
+    p.add_argument("--type", type=int, default=0, help="entry type byte (0 = note)")
+    p.set_defaults(run=cmd_databank_set)
+
+    p = sub.add_parser("databank-test", help="write, overwrite, entry types, clear (no restore)")
+    p.add_argument("address")
     p.add_argument("--entry", type=int, choices=range(1, 11), metavar="1-10",
                    help="entry to test with (default: the last empty one)")
-    p.add_argument("--overwrite", action="store_true",
-                   help="allow an entry in use; it is put back afterwards")
-    p.add_argument("--yes", action="store_true")
     p.set_defaults(run=cmd_databank_test)
 
     p = sub.add_parser("adinterval", help="how often the watch advertises (read-only)")
@@ -2336,7 +2739,8 @@ def main():
     p.add_argument("--seconds", type=float, default=60.0)
     p.set_defaults(run=cmd_adinterval)
 
-    p = sub.add_parser("heartbeat", help="does watch-sent data beat the watchdog")
+    p = sub.add_parser("keepalive", aliases=["heartbeat"],
+                       help="Bluetooth keep-alive: does watch-sent data beat the watchdog")
     p.add_argument("address")
     p.add_argument("--minutes", type=float, default=8.0)
     p.set_defaults(run=cmd_heartbeat)
