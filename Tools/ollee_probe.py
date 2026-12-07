@@ -1489,22 +1489,43 @@ def _when(epoch):
         epoch, datetime.timezone.utc).strftime("%a %d %b %H:%M")
 
 
+# Each 0x28 reply is one hourly bucket. The first field is the kind of record,
+# not an index: kind 0 matches steps (tens overnight, hundreds when walking);
+# kind 1 never exceeds 3600 in an hour, so it is very likely seconds of
+# something (still, worn or asleep).
+HISTORY_KINDS = {0: "steps", 1: "kind1 seconds?"}
+
+
 def decode_history(payload):
     if len(payload) < 16:
         return f"{len(payload)}B {hx(payload)}"
-    index = int.from_bytes(payload[0:4], "big")
+    kind = int.from_bytes(payload[0:4], "big")
     start = int.from_bytes(payload[4:8], "big")
     end = int.from_bytes(payload[8:12], "big")
     value = int.from_bytes(payload[12:16], "big")
     span = (end - start) / 60
     extra = f"  +{hx(payload[16:])}" if len(payload) > 16 else ""
-    return (f"#{index:<3} {_when(start)} -> {_when(end)[-5:]} "
+    name = HISTORY_KINDS.get(kind, f"kind {kind}")
+    return (f"{name:<14} {_when(start)} -> {_when(end)[-5:]} "
             f"({span:.0f} min)  value {value}{extra}")
 
 
 async def cmd_history(args):
-    """Read the activity history the app syncs to Apple Health."""
+    """Read the activity history. READING REMOVES IT FROM THE WATCH.
+
+    0x28 is a queue, not an array: each request returns the oldest record and
+    drops it, whatever index is sent, and the count from 0x27 falls to zero.
+    Records read here never reach the Ollee app, so never reach Apple Health.
+    Every record read is appended to ~/ollee-history.csv so none are lost.
+    """
     BleakClient, _ = _bleak()
+    print("Reading the history REMOVES those records from the watch. The Ollee "
+          "app\nwill not get them, so they will not reach Apple Health. They are "
+          "saved to\n~/ollee-history.csv instead.")
+    if not args.yes and _ask("Read and remove them? [y/N]") != "y":
+        sys.exit("Not read. The history is untouched.")
+    path = os.path.expanduser("~/ollee-history.csv")
+    new_file = not os.path.exists(path)
     async with BleakClient(args.address, timeout=30.0) as client:
         link = Link(client, verbose=args.verbose)
         await link.start()
@@ -1513,33 +1534,23 @@ async def cmd_history(args):
             sys.exit("0x27 did not answer.")
         count = int.from_bytes(count_raw[-4:], "big")
         print(f"0x27 says {count} records.\n")
-
-        first = await link.request(T_HISTORY, b"", 4.0)
-        print(f"empty request  {decode_history(first) if first else 'no answer'}")
-
-        # Work out how the index is sent, trying the likeliest forms on #1.
-        form = None
-        for width in (4, 2, 1):
-            reply = await link.request(T_HISTORY, (1).to_bytes(width, "big"), 4.0)
-            if reply is not None:
-                form = width
-                print(f"index as {width} byte(s) works\n")
-                break
-        if form is None:
-            print("\nNo index form was accepted, so only the record above is "
-                  "readable this way.")
-            return
-
         records = []
-        for index in range(min(count, args.limit)):
-            reply = await link.request(T_HISTORY, index.to_bytes(form, "big"), 4.0)
-            line = decode_history(reply) if reply else "no answer"
-            records.append(reply)
-            print(f"  {line}")
-        values = [int.from_bytes(r[12:16], "big") for r in records if r and len(r) >= 16]
-        if values:
-            print(f"\n{len(values)} records, values total {sum(values)}, "
-                  f"max {max(values)}")
+        with open(path, "a") as out:
+            if new_file:
+                out.write("kind,start_epoch,end_epoch,value,raw\n")
+            for _ in range(min(count, args.limit)):
+                reply = await link.request(T_HISTORY, b"", 4.0)
+                if reply is None:
+                    break            # code 7: the queue is empty
+                records.append(reply)
+                print(f"  {decode_history(reply)}")
+                if len(reply) >= 16:
+                    f = [int.from_bytes(reply[i:i + 4], "big") for i in (0, 4, 8, 12)]
+                    out.write(f"{f[0]},{f[1]},{f[2]},{f[3]},{reply.hex()}\n")
+        left = await link.request(T_HISTORY_COUNT, b"", 4.0)
+    print(f"\n{len(records)} records read and saved to {path}")
+    if left is not None:
+        print(f"0x27 now says {int.from_bytes(left[-4:], 'big')} left.")
 
 
 async def cmd_databank(args):
@@ -1562,12 +1573,29 @@ async def _read_databank(link):
     return bytes(raw) if raw is not None else None
 
 
-async def cmd_databank_test(args):
-    """Write entry 10, let you look at the watch, then put it back.
+def _pick_databank_entry(entries, wanted, overwrite):
+    """0-based entry to test with: as asked, else the last empty one."""
+    if wanted:
+        index = wanted - 1
+        if entries[index][1] and not overwrite:
+            sys.exit(f"Entry {wanted} is in use ({entries[index][1]!r}). Add "
+                     "--overwrite to use it anyway; it is put back afterwards.")
+        return index
+    for index in range(DATABANK_COUNT - 1, -1, -1):
+        if not entries[index][1]:
+            return index
+    if overwrite:
+        return DATABANK_COUNT - 1
+    sys.exit("Every entry is in use. Add --overwrite to borrow entry 10; it is "
+             "put back afterwards.")
 
-    The write format is a guess by analogy with the settings block: 0x3C reads
-    the whole bank, so 0x3B probably writes the whole bank. If the watch
-    refuses that, a single-entry form is tried instead.
+
+async def cmd_databank_test(args):
+    """Write one entry, let you look at the watch, then put it back.
+
+    Uses the last empty entry unless told otherwise, so nothing of yours is
+    touched. 0x3C reads the whole bank, so 0x3B probably writes the whole bank;
+    if the watch refuses that, a single-entry form is tried instead.
     """
     BleakClient, _ = _bleak()
     async with BleakClient(args.address, timeout=30.0) as client:
@@ -1576,30 +1604,34 @@ async def cmd_databank_test(args):
         original = await _read_databank(link)
         if original is None or len(original) != DATABANK_COUNT * DATABANK_ENTRY:
             sys.exit("Could not read a 220-byte databank, so nothing is written.")
-        if databank_entries(original)[9][1]:
-            sys.exit("Entry 10 is in use. Empty it in the app first, so nothing "
-                     "of yours is overwritten.")
+        i = _pick_databank_entry(databank_entries(original),
+                                 getattr(args, "entry", None),
+                                 getattr(args, "overwrite", False))
+        lo, hi = i * DATABANK_ENTRY, (i + 1) * DATABANK_ENTRY
+        print(f"Testing with entry {i + 1}"
+              + (f" (borrowing {databank_entries(original)[i][1]!r})"
+                 if databank_entries(original)[i][1] else " (empty)"))
 
         entry = databank_entry_bytes(0, args.text)
-        whole = original[:9 * DATABANK_ENTRY] + entry
-        forms = [("whole bank, 220 bytes", whole, lambda e: original[:9 * DATABANK_ENTRY] + e),
-                 ("one entry, index then 22 bytes", bytes([9]) + entry,
-                  lambda e: bytes([9]) + e)]
+        forms = [("whole bank, 220 bytes",
+                  lambda e: original[:lo] + e + original[hi:]),
+                 ("one entry, index then 22 bytes", lambda e: bytes([i]) + e)]
 
         used = None
-        for label, payload, rebuild in forms:
+        for label, build in forms:
             print(f"\nTrying {label} ...")
-            reply = await link.request(T_DATABANK_WRITE, payload, 6.0)
+            reply = await link.request(T_DATABANK_WRITE, build(entry), 6.0)
             got = None
             for _ in range(5):
                 await asyncio.sleep(1.0)
                 got = await _read_databank(link)
-                if got is not None and databank_entries(got)[9][1] == args.text:
+                if got is not None and databank_entries(got)[i][1] == args.text:
                     break
-            now = databank_entries(got)[9][1] if got else None
-            print(f"  ack {'yes' if reply is not None else 'no'}; entry 10 now reads {now!r}")
+            now = databank_entries(got)[i][1] if got else None
+            print(f"  ack {'yes' if reply is not None else 'no'}; "
+                  f"entry {i + 1} now reads {now!r}")
             if now == args.text:
-                used = (label, rebuild)
+                used = (label, build)
                 break
         if used is None:
             print("\nNeither form wrote the entry. 0x3B is not a plain databank "
@@ -1608,17 +1640,16 @@ async def cmd_databank_test(args):
 
         print(f"\n0x3B writes the databank ({used[0]}).")
         if not args.yes:
-            _ask(f"Open the Databank face on the watch: entry 10 should read "
+            _ask(f"Open the Databank on the watch: entry {i + 1} should read "
                  f"{args.text!r}. Press Enter to put it back:")
-        restore = used[1](original[9 * DATABANK_ENTRY:])
-        await link.request(T_DATABANK_WRITE, restore, 6.0)
+        await link.request(T_DATABANK_WRITE, used[1](original[lo:hi]), 6.0)
         for _ in range(5):
             await asyncio.sleep(1.0)
             got = await _read_databank(link)
             if got == original:
                 print("Restored: the databank is exactly as it was.")
                 return
-        print("Restore did not read back cleanly. Check entry 10 in the app.")
+        print(f"Restore did not read back cleanly. Check entry {i + 1} in the app.")
 
 
 async def _activity(link):
@@ -1742,9 +1773,15 @@ class _Tee:
 
 def _ask(question):
     try:
-        return input(f"\n>>> {question} ").strip().lower()
+        answer = input(f"\n>>> {question} ").strip().lower()
     except EOFError:
-        return ""
+        answer = ""
+    # The typed answer reaches the screen but not the report; put it there.
+    if isinstance(sys.stdout, _Tee):
+        for stream in sys.stdout.streams[1:]:
+            stream.write(f"{answer or '(Enter)'}\n")
+            stream.flush()
+    return answer
 
 
 async def _stage(title, coroutine_factory, results):
@@ -1873,6 +1910,80 @@ async def cmd_session(args):
     print("Send that file back.")
 
 
+async def cmd_session3(args):
+    """What session 2 left: heartbeat, databank write, chimes, settings."""
+    import datetime
+    _bleak()
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M")
+    path = os.path.expanduser(f"~/ollee-report3-{stamp}.txt")
+    screen = sys.stdout
+    report = open(path, "w")
+    sys.stdout = _Tee(screen, report)
+    results, answers = [], []
+    address = args.address
+
+    def ns(**kw):
+        base = dict(address=address, quiet=False, yes=True, force=False, verbose=False)
+        base.update(kw)
+        return argparse.Namespace(**base)
+
+    try:
+        print(f"Ollee session 3 report {stamp}, watch {address}")
+        print("Phone Bluetooth OFF and the Ollee app closed, except when a "
+              "round asks for it.")
+
+        if _ask("1. Heartbeat test: about 8 minutes, leave the watch and the "
+                "Deck alone. Run it? [Y/n]") != "n":
+            await _stage("1. Heartbeat vs the watchdog",
+                         lambda: cmd_heartbeat(ns(minutes=8.0)), results)
+            answers.append(("Forge A count went up (hb n)",
+                            _ask("Look at Forge A: is the number after 'hb' "
+                                 "above 0? [y/n]")))
+
+        if _ask("2. Databank write: puts COBWEBS in an empty entry, you check "
+                "it, then it is removed. Run it? [Y/n]") != "n":
+            await _stage("2. Databank write and restore",
+                         lambda: cmd_databank_test(ns(text="COBWEBS", yes=False,
+                                                      entry=None, overwrite=False)),
+                         results)
+            answers.append(("Databank showed COBWEBS",
+                            _ask("Did the watch show COBWEBS in the databank? [y/n]")))
+
+        if _ask("3. Chime rounds: needs the Ollee app. Run them? [Y/n]") != "n":
+            hunt = []
+
+            async def run_chimes():
+                hunt.extend(await chime_hunt(address))
+            await _stage("3. Chime hunt", run_chimes, results)
+            for what, changes, hits in hunt:
+                answers.append((f"Chime: {what}"[:40],
+                                f"{len(changes)} change(s)" + (" + melody" if hits else "")))
+
+        if _ask("4. Settings rounds: needs the Ollee app. Run them? [Y/n]") != "n":
+            hunt = []
+
+            async def run_settings():
+                hunt.extend(await chime_hunt(address, SETTINGS_ROUNDS, "SETTINGS HUNT"))
+            await _stage("4. Settings hunt", run_settings, results)
+            for what, changes, hits in hunt:
+                answers.append((f"Setting: {what}"[:40], f"{len(changes)} change(s)"))
+
+        print("\n" + "=" * 60)
+        print("SUMMARY")
+        print("=" * 60)
+        for title, outcome in results:
+            print(f"  {title:<52} {outcome}")
+        if answers:
+            print("\nWhat you observed:")
+            for question, answer in answers:
+                print(f"  {question:<40} {answer or '(no answer)'}")
+    finally:
+        sys.stdout = screen
+        report.close()
+    print(f"\nReport saved: {path}")
+    print("Send that file back.")
+
+
 async def cmd_session2(args):
     """The follow-up run: everything the first report raised."""
     import datetime
@@ -1926,8 +2037,6 @@ async def cmd_session2(args):
                             _ask("Now Forge A: does it still show 'hb'? This is the "
                                  "real test. [y/n]")))
 
-        await _stage("5. Activity history",
-                     lambda: cmd_history(ns(limit=60)), results)
         await _stage("6. Second write: steps goal +1 and back",
                      lambda: cmd_activity_test(ns()), results)
         await _stage("7. Action 0x2D",
@@ -1940,10 +2049,11 @@ async def cmd_session2(args):
         if _ask("Test writing the databank? Writes entry 10, which you then check "
                 "on the watch, then puts it back. [Y/n]") != "n":
             await _stage("8b. Databank write and restore",
-                         lambda: cmd_databank_test(ns(text="COBWEBS", yes=False)),
+                         lambda: cmd_databank_test(ns(text="COBWEBS", yes=False,
+                                                     entry=None, overwrite=False)),
                          results)
-            answers.append(("Databank entry 10 showed COBWEBS",
-                            _ask("Did the watch show COBWEBS as entry 10? [y/n]")))
+            answers.append(("Databank showed COBWEBS",
+                            _ask("Did the watch show COBWEBS in the databank? [y/n]")))
         await _stage("9. Advertising interval",
                      lambda: cmd_adinterval(ns(seconds=60.0)), results)
         if _ask("Hunt for the chime settings? Needs the Ollee app on your "
@@ -2123,6 +2233,10 @@ def main():
     p.add_argument("address")
     p.set_defaults(run=cmd_session2)
 
+    p = sub.add_parser("session3", help="heartbeat, databank write, chimes, settings")
+    p.add_argument("address")
+    p.set_defaults(run=cmd_session3)
+
     p = sub.add_parser("chime-hunt", help="change chimes in the app, see what moves (reads only)")
     p.add_argument("address")
     p.set_defaults(run=cmd_chime_hunt)
@@ -2131,10 +2245,11 @@ def main():
     p.add_argument("address")
     p.set_defaults(run=cmd_settings_hunt)
 
-    p = sub.add_parser("history", help="read the activity history (read-only)")
+    p = sub.add_parser("history", help="read the activity history (REMOVES it from the watch)")
     p.add_argument("address")
     p.add_argument("--limit", type=int, default=60)
     p.add_argument("--verbose", action="store_true")
+    p.add_argument("--yes", action="store_true", help="skip the warning")
     p.set_defaults(run=cmd_history)
 
     p = sub.add_parser("activity-test", help="steps goal +1, check, put it back (writes)")
@@ -2148,6 +2263,10 @@ def main():
     p = sub.add_parser("databank-test", help="write entry 10, check it, put it back")
     p.add_argument("address")
     p.add_argument("--text", default="COBWEBS")
+    p.add_argument("--entry", type=int, choices=range(1, 11), metavar="1-10",
+                   help="entry to test with (default: the last empty one)")
+    p.add_argument("--overwrite", action="store_true",
+                   help="allow an entry in use; it is put back afterwards")
     p.add_argument("--yes", action="store_true")
     p.set_defaults(run=cmd_databank_test)
 

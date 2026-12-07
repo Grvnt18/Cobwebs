@@ -329,7 +329,7 @@ Asked with an empty payload, `0x22`–`0x4F`:
 | --- | --- | --- |
 | `0x27` | 4 bytes, `40` | History record count |
 | `0x28` | 16 bytes | **A history record** — see below |
-| `0x2C` | `01 00 00 00` | Unknown read |
+| `0x2C` | `01 00 00 00`, later `00 0f 00 00` | Unknown read; it changes |
 | `0x2D` | acknowledged, no data | **An action** — likely the beep heard during the survey |
 | `0x30` | `00 00 13 88 14` | **Steps goal 5000 and pulsometer beats 20**, matching the app |
 | `0x35` | 18 bytes | **World time offset −8 h and the weekday names `MOTUWETHFRSASU`**, matching the app |
@@ -343,16 +343,32 @@ databank.
 
 ### History
 
+**`0x28` is a queue, and reading it is destructive.** Each request returns the
+oldest record and removes it, whatever index is sent; `0x27` counted 22, then
+0 after they were read, and an empty queue answers with error code 7. Records
+read by anything but the Ollee app never reach Apple Health, so the probe's
+`history` command warns, asks first, and saves every record to
+`~/ollee-history.csv`. A Cobwebs app that reads history takes over the Apple
+Health sync and must write every record it pops.
+
 ```
-00 00 00 00 | 6b 10 5c a0 | 6b 10 6a b0 | 00 00 00 b7
-index 0      Wed 2 Dec 18:00  -> 19:00      value 183
+00 00 00 01 | 6b 16 3d 50 | 6b 16 4b 60 | 00 00 0d 51
+kind 1        Mon 05:00     -> 06:00      3409
 ```
 
-An hour-long bucket on the hour, with a value of 183 — very likely steps. That
-is the record the app syncs to Apple Health. **One hour is far too coarse for
-sleep tracking**, but the channel is now known; whether finer records exist is
-the next thing to find out. `0x29` needs a payload and may acknowledge or clear
-history after a sync, so nothing sends it.
+The first field is the **kind**, not an index. Each hour has two records:
+
+| Kind | Overnight | Morning walk | Reading |
+| --- | --- | --- | --- |
+| 0 | 30, 32, 43 | 645 | **Steps** |
+| 1 | 3058, 3130, 3409 | 1968 | Never above 3600: **seconds of something per hour** — stillness, wear or sleep |
+
+Kind 1 is the more interesting one for sleep: it was highest in the small
+hours and dropped when walking. It is still hourly. A partial bucket
+(23:41 → 00:00) appears where the watch's hour was interrupted.
+
+`0x29` needs a payload and may acknowledge or clear history after a sync, so
+nothing sends it.
 
 ### Databank
 
@@ -362,7 +378,7 @@ padding. The one entry in use is the note "KICK ASS", matching the app.
 
 `0x3B` is the write. It needs a payload; whether it takes the whole 220-byte
 bank or one indexed entry is what `databank-test` finds out, writing
-`COBWEBS` into entry 10 and restoring the bank afterwards.
+`COBWEBS` into the last empty entry and restoring the bank afterwards.
 
 **The custom chime command is still unfound.** Candidates are `0x22`, `0x42`
 and `0x43` (all need a payload); a PacketLogger capture of the app's Custom
@@ -402,3 +418,16 @@ question: **does data sent by the watch reset the watchdog?** If it does, a
 face sending a heartbeat every two minutes keeps the link up indefinitely, and
 iOS never has to reconnect. `Faces/Heartbeat.js` and the `heartbeat`
 subcommand test exactly that.
+
+## Third hardware session (7 Dec)
+
+- **Slot fix confirmed.** Heartbeat to A, then Coin Flip to C: both ran and A
+  was untouched. Every chunk now carries its slot byte.
+- **`0x31` writes activity settings**: steps goal 5000 → 5001 → 5000, each
+  acknowledged and read back.
+- **`0x2D`** acknowledges with no payload and made no visible or audible change.
+- **History is a destructive queue** (above).
+- **No empty-payload read holds the custom chime** after one was sent from the
+  app: neither its text nor a note pattern showed in any reply.
+- Advertising: only two advertisements seen in 60 s on Linux, 4 s apart, so
+  inconclusive.
