@@ -10,7 +10,7 @@ import OlleeProtocol
 /// Immediately and allow running when locked so it fires without a prompt.
 ///
 /// The app must set `SendToOllee.notifier` during launch.
-@available(iOS 16.0, macOS 13.0, *)
+@available(iOS 16.0, *)
 public struct SendToOllee: AppIntent {
     public static var title: LocalizedStringResource = "Send to Ollee"
     public static var description = IntentDescription(
@@ -49,7 +49,7 @@ public struct SendToOllee: AppIntent {
     }
 }
 
-@available(iOS 16.0, macOS 13.0, *)
+@available(iOS 16.0, *)
 public enum SendToOlleeError: Error, CustomLocalizedStringResourceConvertible {
     case notReady
 

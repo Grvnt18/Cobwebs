@@ -3,8 +3,9 @@ import PackageDescription
 
 let package = Package(
     name: "Cobwebs",
-    // Matches the app (project.yml): App Intents need iOS 16 and macOS 13.
-    platforms: [.iOS(.v16), .macOS(.v13)],
+    // iOS only, matching the app (project.yml): App Intents need iOS 16.
+    // Linux still builds and tests the protocol layer.
+    platforms: [.iOS(.v16)],
     products: [
         .library(name: "OlleeProtocol", targets: ["OlleeProtocol"]),
         // App Intents, so Shortcuts automations can push notifications.

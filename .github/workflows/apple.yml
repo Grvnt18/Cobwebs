@@ -1,6 +1,8 @@
 name: apple
 
-# The iOS build on macOS. macOS minutes are billed at ten times Linux, so this
+# The iOS app build. Only iOS is supported; the job runs on macOS because
+# Xcode only exists there, and macOS minutes are billed at ten times Linux.
+# So it is a single iOS build (the Linux job already runs the tests), and it
 # runs only when the app or the Apple-only code changes, or by hand from the
 # Actions tab. The release workflow builds the app again before TestFlight.
 on:
@@ -21,11 +23,9 @@ concurrency:
 jobs:
   apple:
     runs-on: macos-latest
-    timeout-minutes: 30
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - run: swift build
-      - run: swift test
       - name: Generate the Xcode project
         run: |
           brew install xcodegen

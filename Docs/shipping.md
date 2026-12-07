@@ -89,10 +89,14 @@ and macOS minutes are billed at ten times Linux. So:
 | Workflow | Runner | Runs when |
 | --- | --- | --- |
 | `test` | Linux | `Sources/`, `Tests/`, `Package.swift`, `Faces/` or `Tools/facetests/` change; or by hand |
-| `apple` | macOS | `App/`, `project.yml`, `Sources/OlleeBluetooth/` or `Sources/CobwebsIntents/` change; or by hand |
+| `apple` (iOS build only) | macOS | `Package.swift`, `App/`, `project.yml`, `Sources/OlleeBluetooth/` or `Sources/CobwebsIntents/` change; or by hand |
 | `release` | macOS | a `v*` tag is pushed; or by hand |
 
 Docs and the Deck probe trigger nothing. Each workflow cancels its own older
 run when a newer push arrives, and every job has a timeout. Commits are
 batched locally and pushed once per batch; add `[skip ci]` to a commit
 message to skip the run for a push that does not need it.
+
+The app is iOS only. `apple` still needs a macOS runner, because Xcode and
+the iOS SDK exist only there, but it does one iOS build and nothing else:
+the tests run on Linux.

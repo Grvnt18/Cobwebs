@@ -517,6 +517,21 @@ type 1 showed `PEYPE 1`, type 2 `LEYPE 2`, type 3 `NEYPE 3` — the first
 letter is replaced by a type marker (P, L, N). The display shows six
 characters (`SPIDERS` → `SPIDER`).
 
+The app's type menu is **none, phone, list, note, reminder, password**, and
+the type-1 test entry showed as *phone* in the app, so the byte is the menu
+index:
+
+| Byte 0 | App type | Watch marker |
+| --- | --- | --- |
+| 0 | none | (text only) |
+| 1 | phone | P |
+| 2 | list | L |
+| 3 | note | N |
+| 4 | reminder | session 6 checks |
+| 5 | password | session 6 checks |
+
+Alarm on/off states as read on 7 Dec are the wearer's own choices.
+
 **Custom chime:** sending a new melody changed no readable byte; changing the
 instrument changed alarm byte 32. The melody upload command is still unknown,
 with `0x43` the best candidate; a capture of the app settles it, as it does
