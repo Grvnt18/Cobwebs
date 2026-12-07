@@ -1,0 +1,40 @@
+name: apple
+
+# The iOS build on macOS. macOS minutes are billed at ten times Linux, so this
+# runs only when the app or the Apple-only code changes, or by hand from the
+# Actions tab. The release workflow builds the app again before TestFlight.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "App/**"
+      - "project.yml"
+      - "Sources/OlleeBluetooth/**"
+      - "Sources/CobwebsIntents/**"
+  workflow_dispatch:
+
+concurrency:
+  group: apple-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  apple:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: swift build
+      - run: swift test
+      - name: Generate the Xcode project
+        run: |
+          brew install xcodegen
+          xcodegen generate
+      - name: Build the app for iOS
+        # First time OlleeBluetooth and CobwebsIntents are compiled at all:
+        # both are behind canImport guards, so the Linux job skips them.
+        run: |
+          xcodebuild -project Cobwebs.xcodeproj -scheme Cobwebs \
+            -destination 'generic/platform=iOS' \
+            -skipPackagePluginValidation \
+            CODE_SIGNING_ALLOWED=NO build
+

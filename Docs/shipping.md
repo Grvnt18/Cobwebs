@@ -80,3 +80,19 @@ that is the most common way a release run fails at the last step.
   required-reason APIs actually used.
 - CoreBluetooth does nothing in the simulator, so TestFlight on a real phone is
   the only way to test any of this.
+
+## Keeping Actions inside the free allowance
+
+The account's free Actions allowance is shared with the other repositories,
+and macOS minutes are billed at ten times Linux. So:
+
+| Workflow | Runner | Runs when |
+| --- | --- | --- |
+| `test` | Linux | `Sources/`, `Tests/`, `Package.swift`, `Faces/` or `Tools/facetests/` change; or by hand |
+| `apple` | macOS | `App/`, `project.yml`, `Sources/OlleeBluetooth/` or `Sources/CobwebsIntents/` change; or by hand |
+| `release` | macOS | a `v*` tag is pushed; or by hand |
+
+Docs and the Deck probe trigger nothing. Each workflow cancels its own older
+run when a newer push arrives, and every job has a timeout. Commits are
+batched locally and pushed once per batch; add `[skip ci]` to a commit
+message to skip the run for a push that does not need it.

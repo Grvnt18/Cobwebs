@@ -1,9 +1,31 @@
 name: test
 
+# Runs only when something it tests changes. Pushes that touch only Docs/ or
+# the Deck probe (Tools/ollee_probe.py) run nothing, to keep Actions minutes
+# inside the free allowance. The macOS build lives in apple.yml.
 on:
   push:
     branches: [main]
+    paths:
+      - "Sources/**"
+      - "Tests/**"
+      - "Package.swift"
+      - "Package.resolved"
+      - "Faces/**"
+      - "Tools/facetests/**"
   pull_request:
+    paths:
+      - "Sources/**"
+      - "Tests/**"
+      - "Package.swift"
+      - "Faces/**"
+      - "Tools/facetests/**"
+  workflow_dispatch:
+
+# A newer push cancels a run still going for the same branch.
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   linux:
@@ -11,35 +33,18 @@ jobs:
     # OlleeBluetooth is behind canImport(CoreBluetooth) and builds to nothing
     # here; the macOS job is what type-checks it.
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     container: swift:5.10
     steps:
       - uses: actions/checkout@v4
       - run: swift build
       - run: swift test
 
-  apple:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - run: swift build
-      - run: swift test
-      - name: Generate the Xcode project
-        run: |
-          brew install xcodegen
-          xcodegen generate
-      - name: Build the app for iOS
-        # First time OlleeBluetooth and CobwebsIntents are compiled at all:
-        # both are behind canImport guards, so the Linux job skips them.
-        run: |
-          xcodebuild -project Cobwebs.xcodeproj -scheme Cobwebs \
-            -destination 'generic/platform=iOS' \
-            -skipPackagePluginValidation \
-            CODE_SIGNING_ALLOWED=NO build
-
   face:
     # The watchface is plain JavaScript; keep it parsing and under the
     # watch's 8158-byte script limit.
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
