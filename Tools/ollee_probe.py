@@ -252,7 +252,7 @@ def snapshot_targets():
     return SNAPSHOT_READS + SNAPSHOT_REFUSED + unknown
 
 
-async def take_snapshot(address):
+async def take_snapshot(address, targets=None):
     """Every safe read, with an empty payload. Nothing here writes."""
     BleakClient, _ = _bleak()
     shot = {}
@@ -261,7 +261,7 @@ async def take_snapshot(address):
     async with BleakClient(address, timeout=30.0) as client:
         link = Link(client, verbose=False)
         await link.start()
-        for target in snapshot_targets():
+        for target in targets or snapshot_targets():
             reply = await link.request(target, b"", 2.5)
             if reply is not None:
                 shot[target] = ("data", bytes(reply))
@@ -393,10 +393,10 @@ CHIME_ROUNDS = [
 ]
 
 
-async def _snapshot_with_retry(address):
+async def _snapshot_with_retry(address, targets=None):
     while True:
         try:
-            return await take_snapshot(address)
+            return await take_snapshot(address, targets)
         except Exception as exc:
             print(f"\n[snapshot failed: {type(exc).__name__}: {exc}]")
             again = _ask("Close the Ollee app, turn phone Bluetooth off, wake the "
@@ -420,15 +420,21 @@ SETTINGS_ROUNDS = [
 ]
 
 
-async def chime_hunt(address, rounds=None, title="CHIME HUNT", start=1):
-    """Guided rounds: change one thing in the app, see which bytes moved."""
+async def chime_hunt(address, rounds=None, title="CHIME HUNT", start=1,
+                     first=None, targets=None):
+    """Guided rounds: change one thing in the app, see which bytes moved.
+    `first` reuses a snapshot just taken; `targets` limits the reads."""
     rounds = list(rounds or CHIME_ROUNDS)[start - 1:]
     found = []
-    print("Taking the starting snapshot (reads only).")
-    previous = await _snapshot_with_retry(address)
-    if previous is None:
-        return found
-    report_tone(previous, "start")
+    if first is not None:
+        previous = first
+        print("Starting from the snapshot just taken.")
+    else:
+        print("Taking the starting snapshot (reads only).")
+        previous = await _snapshot_with_retry(address, targets)
+        if previous is None:
+            return found
+        report_tone(previous, "start")
     number = start - 1
     while True:
         number += 1
@@ -451,7 +457,7 @@ async def chime_hunt(address, rounds=None, title="CHIME HUNT", start=1):
         if what == "s":
             continue
         what = what or suggestion
-        current = await _snapshot_with_retry(address)
+        current = await _snapshot_with_retry(address, targets)
         if current is None:
             break
         changes = diff_snapshots(previous, current)
@@ -2418,15 +2424,19 @@ SESSION5_TESTS = [
 #
 # One pass over everything still open, in as little time as possible.
 # Nothing is put back: the wearer fixes it all in the app afterwards, from the
-# list printed at the end. Every step runs on its own too:
-#     session6 ADDRESS --only rings          one step (or several: rings,faces)
-#     session6 ADDRESS --from faces          that step and everything after
+# list printed at the end. All the Deck's writes go in one connection, then
+# one tour of the watch answers for all of them. Every step reruns alone:
+#     session6 ADDRESS --only look           one step (or several: look,rings)
+#     session6 ADDRESS --from app            that step and everything after
 #     session6 ADDRESS --only settings --round 5
 #     session6 ADDRESS --list                the step names
 
-S6 = {}          # what earlier steps changed, for the questions in the app step
+S6 = {}          # what earlier steps learned, for later questions
 S6_UNDO = []     # human-readable "was / now" lines for the end of the run
 START6 = os.path.expanduser("~/ollee-start6.json")
+# The alarm and face records as the Deck left them, so rerunning `writes`
+# does not nudge the alarm a second minute or swap the faces back.
+APPLIED6 = os.path.expanduser("~/ollee-applied6.json")
 # Texts the probe has ever written to the databank; cleanup clears only these.
 DATABANK_TEST_TEXTS = {"COBWEBS", "SPIDERS", "TYPE 1", "TYPE 2", "TYPE 3",
                        "TYPE 4", "TYPE 5", "ABCDEFGHIJKLMNOPQRST"}
@@ -2436,26 +2446,49 @@ DATABANK_TYPES = ["none", "phone", "list", "note", "reminder", "password"]
 # Weekday names, two letters each, Monday first. Letter + digit, so whichever
 # pair the watch shows names the day it picked.
 WEEKDAYS_TEST = b"A1B2C3D4E5F6G7"
+# Ring numbers already named: 0/2/4/15 played or picked in the app; 5-8 and
+# 12 are the daily alarm slots, which the app names after their rings.
+RINGS_KNOWN = {0: "Classic", 2: "Westminster", 4: "Wire", 5: "Plumber",
+               6: "Indy", 7: "Galactic", 8: "Dinosaur", 12: "Blocks", 15: "Custom"}
+# The unnamed ones, plus two known ones as a check on the daily-slot names.
+RINGS_TO_PLAY = [1, 3, 9, 10, 11, 13, 14, 5, 12]
+# Settings rounds for session 6: one per picker. The third time format and
+# the Time page are left out (the weekday names and world time are 0x35,
+# which the writes step maps directly).
+SETTINGS6_ROUNDS = [r for r in SETTINGS_ROUNDS
+                    if "remaining choice" not in r and "Settings > Time:" not in r]
+# Reads that settings rounds can move. The full sweep (unknown targets too)
+# runs only at the start and the end.
+FAST_READS = SNAPSHOT_READS
 
 
 def _undo(what, was, now):
     S6_UNDO.append(f"{what}: was {was}, now {now}")
 
 
-def _save_snapshot(shot, path):
+def _json_load(path):
     import json
-    data = {f"{t:02x}": [kind, value.hex() if isinstance(value, bytes) else value]
-            for t, (kind, value) in shot.items()}
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def _json_save(path, data):
+    import json
     with open(path, "w") as f:
         json.dump(data, f)
 
 
+def _save_snapshot(shot, path):
+    _json_save(path, {f"{t:02x}": [kind, value.hex() if isinstance(value, bytes) else value]
+                      for t, (kind, value) in shot.items()})
+
+
 def _load_snapshot(path):
-    import json
-    with open(path) as f:
-        data = json.load(f)
     return {int(t, 16): (kind, bytes.fromhex(v) if kind == "data" else v)
-            for t, (kind, v) in data.items()}
+            for t, (kind, v) in _json_load(path).items()}
 
 
 async def s6_keepalive(address, args):
@@ -2471,184 +2504,104 @@ async def s6_clock(address, args):
     await test_time(address)
 
 
-async def s6_name(address, args):
-    client, link = await _open(address)
-    try:
-        original = await link.request(T_NAME_READ, b"", 4.0)
-        if original is None or len(original) != 6:
-            sys.exit("0x2E did not give 6 bytes, so the name tag is not touched.")
-        original = bytes(original)
-        got, ok = await _write_verified(link, T_NAME_WRITE, b"COBWEB", T_NAME_READ,
-                                        lambda r: r == b"COBWEB")
-        print(f"Name tag {original!r} -> 'COBWEB': {_verdict(ok)}")
-        _undo("Name tag", repr(original.decode("ascii", "replace")), "'COBWEB'")
-    finally:
-        await client.__aexit__(None, None, None)
-    _ask("Find the name tag on the watch. Where is it and does it say COBWEB? "
-         "(e.g. 'Name face, yes' or 'not found'):")
+async def _w_name(link, applied):
+    original = await link.request(T_NAME_READ, b"", 4.0)
+    if original is None or len(original) != 6:
+        raise SystemExit("0x2E did not give 6 bytes; name tag not touched")
+    original = bytes(original)
+    if original == b"COBWEB":
+        print("Name tag: already COBWEB")
+        return
+    got, ok = await _write_verified(link, T_NAME_WRITE, b"COBWEB", T_NAME_READ,
+                                    lambda r: r == b"COBWEB")
+    print(f"Name tag {original!r} -> 'COBWEB': {_verdict(ok)}")
+    _undo("Name tag", repr(original.decode("ascii", "replace")), "'COBWEB'")
 
 
-async def s6_time(address, args):
-    import datetime
-    client, link = await _open(address)
-    try:
-        original = await link.request(T_TIMEDISPLAY_READ, b"", 4.0)
-        if original is None or len(original) != 18:
-            sys.exit("0x35 did not give 18 bytes, so nothing is touched.")
-        original = bytes(original)
-        offset = int.from_bytes(original[0:4], "big", signed=True)
-        new = (offset + 3600).to_bytes(4, "big", signed=True) + WEEKDAYS_TEST
-        got, ok = await _write_verified(link, T_TIMEDISPLAY_WRITE, new,
-                                        T_TIMEDISPLAY_READ, lambda r: r == new)
-        print(f"World time {offset / 3600:+.1f} h -> {(offset + 3600) / 3600:+.1f} h, "
-              f"weekday names {original[4:].decode('ascii', 'replace')!r} -> "
-              f"{WEEKDAYS_TEST.decode()!r}: {_verdict(ok)}")
-        _undo("World time offset", f"{offset / 3600:+.1f} h", f"{(offset + 3600) / 3600:+.1f} h")
-        _undo("Weekday names", original[4:].decode("ascii", "replace"), WEEKDAYS_TEST.decode())
-    finally:
-        await client.__aexit__(None, None, None)
-    today = datetime.date.today().weekday()
-    pair = WEEKDAYS_TEST[today * 2:today * 2 + 2].decode()
-    _ask(f"Clock face: what does the weekday show now? (expected {pair} for "
-         f"today; it was {original[4 + today * 2:6 + today * 2].decode()}):")
-    _ask("Does any face show a second time one hour different from before? "
-         "Which face, or 'none':")
+async def _w_time(link, applied):
+    original = await link.request(T_TIMEDISPLAY_READ, b"", 4.0)
+    if original is None or len(original) != 18:
+        raise SystemExit("0x35 did not give 18 bytes; time display not touched")
+    original = bytes(original)
+    offset = int.from_bytes(original[0:4], "big", signed=True)
+    if original[4:] == WEEKDAYS_TEST:
+        print(f"World time / weekdays: already applied (offset {offset / 3600:+.1f} h)")
+        return
+    new = (offset + 3600).to_bytes(4, "big", signed=True) + WEEKDAYS_TEST
+    got, ok = await _write_verified(link, T_TIMEDISPLAY_WRITE, new,
+                                    T_TIMEDISPLAY_READ, lambda r: r == new)
+    print(f"World time {offset / 3600:+.1f} h -> {(offset + 3600) / 3600:+.1f} h, weekday "
+          f"names {original[4:].decode('ascii', 'replace')!r} -> "
+          f"{WEEKDAYS_TEST.decode()!r}: {_verdict(ok)}")
+    _undo("World time offset", f"{offset / 3600:+.1f} h", f"{(offset + 3600) / 3600:+.1f} h")
+    _undo("Weekday names", original[4:].decode("ascii", "replace"), WEEKDAYS_TEST.decode())
 
 
-async def s6_alarms(address, args):
-    client, link = await _open(address)
-    try:
-        original = await link.request(T_ALARMS, b"", 4.0)
-        if original is None or len(original) != 33:
-            sys.exit("0x2B did not give 33 bytes, so no alarm is touched.")
-        original = bytes(original)
-        for line in decode_alarms(original):
-            print("  before " + line)
-        new = bytearray(original)
-        new[4] = (new[4] + 1) % 60                    # main alarm minute
-        new[7] = new[7] + 1 if new[7] < 30 else 5     # snooze period
-        new[29] = (new[29] + 1) % 60                  # daily 5 minute
-        new = bytes(new)
-        print("\nOne write: main alarm minute +1, snooze period +1, daily 5 "
-              "minute +1. On/off states untouched.")
-        got, ok = await _write_verified(link, T_ALARM_WRITE, alarm_write_payload(new),
-                                        T_ALARMS, lambda r: r[:32] == new[:32])
-        print(f"Alarm write layout: {_verdict(ok)}")
-        if got:
-            for line in decode_alarms(got):
-                print("  after  " + line)
-            print(f"  instrument byte 32 {original[32]} -> {got[32]} "
-                  "(0x25 does not carry it, so it should not move)")
-        _undo("Main alarm", f"{original[3]:02d}:{original[4]:02d}", f"{new[3]:02d}:{new[4]:02d}")
-        _undo("Snooze period", f"{original[7]} min", f"{new[7]} min")
-        _undo("Daily alarm 5", f"{original[28]:02d}:{original[29]:02d}",
-              f"{new[28]:02d}:{new[29]:02d}")
-        S6["alarms"] = (f"main alarm {new[3]:02d}:{new[4]:02d}, snooze {new[7]} min, "
-                        f"daily 5 {new[28]:02d}:{new[29]:02d}")
-    finally:
-        await client.__aexit__(None, None, None)
-    _ask(f"Look at the alarm on the watch: what time does it show? (expected "
-         f"{new[3]:02d}:{new[4]:02d}):")
+async def _w_alarms(link, applied):
+    original = await link.request(T_ALARMS, b"", 4.0)
+    if original is None or len(original) != 33:
+        raise SystemExit("0x2B did not give 33 bytes; alarms not touched")
+    original = bytes(original)
+    if applied.get("alarms") == original.hex():
+        print("Alarms: already nudged by an earlier run")
+        return
+    new = bytearray(original)
+    new[4] = (new[4] + 1) % 60                    # main alarm minute
+    new[7] = new[7] + 1 if new[7] < 30 else 5     # snooze period
+    new[29] = (new[29] + 1) % 60                  # daily 5 minute
+    new = bytes(new)
+    got, ok = await _write_verified(link, T_ALARM_WRITE, alarm_write_payload(new),
+                                    T_ALARMS, lambda r: r[:32] == new[:32])
+    print(f"Alarms, one write (main minute +1, snooze +1, daily 5 minute +1; "
+          f"on/off untouched): {_verdict(ok)}")
+    for a, b in zip(decode_alarms(original), decode_alarms(got or b"")):
+        print(f"  {a}" if a == b else f"  {a}\n    -> {b}")
+    if got:
+        print(f"  instrument byte 32 {original[32]} -> {got[32]} (0x25 does not carry it)")
+        if ok:
+            applied["alarms"] = got.hex()
+    _undo("Main alarm", f"{original[3]:02d}:{original[4]:02d}", f"{new[3]:02d}:{new[4]:02d}")
+    _undo("Snooze period", f"{original[7]} min", f"{new[7]} min")
+    _undo("Daily alarm 5", f"{original[28]:02d}:{original[29]:02d}",
+          f"{new[28]:02d}:{new[29]:02d}")
 
 
-async def s6_rings(address, args):
-    client, link = await _open(address)
-    names = {}
-    try:
-        original = await link.request(T_ALARMS, b"", 4.0)
-        if original is None or len(original) != 33:
-            sys.exit("0x2B did not give 33 bytes, so no alarm is touched.")
-        original = bytes(original)
-        print("Each ring plays once. Type its name as the app lists it.\n"
-              "  r = play it again   Enter = nothing played (type r first, the "
-              "watch drops the odd write)")
-        for ring in range(16):
-            trial = bytearray(original)
-            trial[6] = ring
-            while True:
-                await link.request(T_ALARM_WRITE, alarm_write_payload(trial, preview=True), 6.0)
-                name = _ask(f"Ring {ring}: which one played?")
-                if name != "r":
-                    break
-            names[ring] = name or "nothing"
-        # Quietly back to its own ring, so the alarm does not wake you to ring 15.
-        await _write_verified(link, T_ALARM_WRITE, alarm_write_payload(original),
-                              T_ALARMS, lambda r: r[6] == original[6])
-    finally:
-        await client.__aexit__(None, None, None)
-    print("\nRing numbers:")
-    for ring, name in names.items():
-        print(f"  {ring:2d}  {name}")
-
-
-async def s6_databank(address, args):
+async def _w_databank(link, applied):
     tests = [(4, "TYPE 4"), (5, "TYPE 5"), (0, "ABCDEFGHIJKLMNOPQRST")]
-    _ask("Make sure the Databank is NOT open on the watch, then Enter:")
-    client, link = await _open(address)
-    try:
-        bank = await _read_databank(link)
-        if bank is None or len(bank) != DATABANK_COUNT * DATABANK_ENTRY:
-            sys.exit("Could not read a 220-byte databank, so nothing is written.")
-        entries = databank_entries(bank)
-        # Blank entries, or ones holding an earlier test text.
-        free = [i for i in range(DATABANK_COUNT)
-                if not entries[i][1] or entries[i][1] in DATABANK_TEST_TEXTS]
-        if not free:
-            sys.exit("Every entry holds your own data. Clear one in the app, then "
-                     "rerun: session6 ADDRESS --only databank")
-        tests = tests[:len(free)]
-        used = free[-len(tests):]
-        new = bytearray(bank)
-        for i, (kind, text) in zip(used, tests):
-            new[i * DATABANK_ENTRY:(i + 1) * DATABANK_ENTRY] = databank_entry_bytes(kind, text)
-        new = bytes(new)
-        ok = await _write_bank_until(link, new, new)
-        print(f"One write, {len(tests)} entries: {_verdict(ok)}")
-        S6["databank"] = []
-        for i, (kind, text) in zip(used, tests):
-            print(f"  entry {i + 1}: type {kind} ({DATABANK_TYPES[kind]}) {text!r}")
-            S6["databank"].append((i + 1, kind, text))
-            _undo(f"Databank entry {i + 1}", repr(entries[i][1] or "blank"), repr(text))
-    finally:
-        await client.__aexit__(None, None, None)
-    for n, kind, text in S6["databank"]:
-        _ask(f"Databank entry {n} ({text!r}, type {kind} = {DATABANK_TYPES[kind]}): "
-             "what does the watch show? Does a long one scroll?")
+    bank = await _read_databank(link)
+    if bank is None or len(bank) != DATABANK_COUNT * DATABANK_ENTRY:
+        raise SystemExit("0x3C did not give 220 bytes; databank not touched")
+    entries = databank_entries(bank)
+    free = [i for i in range(DATABANK_COUNT)
+            if not entries[i][1] or entries[i][1] in DATABANK_TEST_TEXTS]
+    if not free:
+        raise SystemExit("every databank entry holds your own data; clear one "
+                         "in the app, then: session6 ADDRESS --only writes")
+    tests = tests[:len(free)]
+    used = free[-len(tests):]
+    new = bytearray(bank)
+    for i, (kind, text) in zip(used, tests):
+        new[i * DATABANK_ENTRY:(i + 1) * DATABANK_ENTRY] = databank_entry_bytes(kind, text)
+    new = bytes(new)
+    if new == bank:
+        print("Databank: test entries already in place")
+        return
+    ok = await _write_bank_until(link, new, new)
+    print(f"Databank, one write, {len(tests)} entries: {_verdict(ok)}")
+    for i, (kind, text) in zip(used, tests):
+        print(f"  entry {i + 1}: type {kind} ({DATABANK_TYPES[kind]}) {text!r}")
+        _undo(f"Databank entry {i + 1}", repr(entries[i][1] or "blank"), repr(text))
 
 
-async def s6_faces(address, args):
-    client, link = await _open(address)
-    try:
-        raw = await link.request(T_FACES, b"", 4.0)
-        if raw is None or len(raw) % 6:
-            sys.exit("0x37 did not give whole 6-byte records, so nothing is touched.")
-        original = bytes(raw)
-        for line in decode_faces(original):
-            print(line)
-    finally:
-        await client.__aexit__(None, None, None)
+def _face_changes(original):
+    """Swap two faces' order, hide one, favourite one. Returns (bytes, notes)."""
     recs = [list(original[i:i + 6]) for i in range(0, len(original), 6)]
     shown = sorted((r for r in recs if not r[2]), key=lambda r: r[5])
-    before = _ask(f"{len(shown)} faces are showing. Start on the Clock face and "
-                  "press M through them all until you are back at the Clock. Type "
-                  "what each one shows, in order, separated by commas:")
-    labels = [x.strip() for x in before.split(",") if x.strip()]
-    mapping = {}
-    if len(labels) == len(shown):
-        mapping = {r[0]: label for r, label in zip(shown, labels)}
-        print("Face IDs, assuming M goes in the 'order' byte's order:")
-        for r in shown:
-            print(f"  ID {r[0]:2d} = {mapping[r[0]]}")
-    else:
-        print(f"You typed {len(labels)} faces; the list shows {len(shown)}, so "
-              "the IDs are matched by hand from the report.")
-
-    movable = [r for r in shown if r[3] and r[0] != 4]
-    new = [list(r) for r in recs]
-    by_id = {r[0]: r for r in new}
+    by_id = {r[0]: r for r in recs}
     notes = []
+    movable = [r for r in shown if r[3] and r[0] != 4]
     if len(movable) >= 2:
-        a, b = by_id[movable[0][0]], by_id[movable[1][0]]
+        a, b = movable[0], movable[1]
         a[5], b[5] = b[5], a[5]
         notes.append(f"swapped the order of IDs {a[0]} and {b[0]}")
     swapped = {r[0] for r in movable[:2]}
@@ -2656,39 +2609,148 @@ async def s6_faces(address, args):
     # are new on this firmware and may be the Forge slots.
     hideable = [r for r in shown if r[1] and r[0] != 4 and r[0] not in swapped]
     hideable = [r for r in hideable if r[0] < 22] or hideable
-    hidden = None
-    if hideable:
-        hidden = by_id[hideable[-1][0]]
+    hidden = hideable[-1] if hideable else None
+    if hidden:
         hidden[2] = 1
         notes.append(f"hid ID {hidden[0]}")
-    favourite = next((by_id[r[0]] for r in shown
-                      if not r[4] and r[0] != 4 and r[0] not in swapped
-                      and (hidden is None or r[0] != hidden[0])), None)
-    if favourite is not None:
+    favourite = next((r for r in shown if not r[4] and r[0] != 4
+                      and r[0] not in swapped and r is not hidden), None)
+    if favourite:
         favourite[4] = 1
         notes.append(f"made ID {favourite[0]} a favourite")
-    payload = b"".join(bytes(r) for r in new)
-    if payload == original:
-        print("No face can be moved, hidden or favourited; nothing written.")
+    return b"".join(bytes(by_id[r[0]]) for r in recs), notes
+
+
+async def _w_faces(link, applied):
+    original = await link.request(T_FACES, b"", 4.0)
+    if original is None or len(original) % 6:
+        raise SystemExit("0x37 did not give whole 6-byte records; faces not touched")
+    original = bytes(original)
+    if applied.get("faces") == original.hex():
+        print("Faces: already changed by an earlier run")
         return
+    payload, notes = _face_changes(original)
+    if payload == original:
+        print("Faces: nothing can be moved, hidden or favourited")
+        return
+    got, ok = await _write_verified(link, T_FACES_WRITE, payload, T_FACES,
+                                    lambda r: r == payload)
+    print("Faces, one write: " + ", ".join(notes) + f": {_verdict(ok)}")
+    if ok:
+        applied["faces"] = payload.hex()
+    _undo("Faces", "as before", ", ".join(notes))
+
+
+async def s6_writes(address, args):
+    """Every Deck write in one connection. No questions: `look` asks them."""
+    _ask("Databank NOT open on the watch? Then Enter:")
+    applied = _json_load(APPLIED6)
     client, link = await _open(address)
     try:
-        got, ok = await _write_verified(link, T_FACES_WRITE, payload, T_FACES,
-                                        lambda r: r == payload)
-        print("One write: " + ", ".join(notes) + f": {_verdict(ok)}")
+        for write in (_w_name, _w_time, _w_alarms, _w_databank, _w_faces):
+            try:
+                await write(link, applied)
+            except SystemExit as stop:
+                print(f"[skipped: {stop}]")
     finally:
         await client.__aexit__(None, None, None)
-    S6["faces"] = ", ".join(notes)
-    _undo("Faces", "as before", ", ".join(notes))
-    if mapping:
-        expect = [mapping[r[0]] for r in sorted((r for r in new if not r[2]),
-                                                key=lambda r: r[5])]
-        print("If the order and hiding both took, you will see: " + ", ".join(expect))
-    _ask("Press M through the faces again from the Clock. Type what each shows, "
-         "in order, separated by commas:")
-    if favourite is not None:
-        _ask(f"Anything different about {mapping.get(favourite[0], f'face ID {favourite[0]}')} "
-             "(now a favourite)? Describe, or Enter:")
+        _json_save(APPLIED6, applied)
+
+
+async def s6_look(address, args):
+    """One tour of the watch for everything `writes` changed."""
+    import datetime
+    client, link = await _open(address)
+    try:
+        name = await link.request(T_NAME_READ, b"", 4.0)
+        times = await link.request(T_TIMEDISPLAY_READ, b"", 4.0)
+        alarms = await link.request(T_ALARMS, b"", 4.0)
+        bank = await _read_databank(link)
+        faces = await link.request(T_FACES, b"", 4.0)
+    finally:
+        await client.__aexit__(None, None, None)
+    print("\nWhat the watch stores now:")
+    if name:
+        print(f"  name tag {bytes(name)!r}")
+    today = datetime.date.today().weekday()
+    pair = "??"
+    if times and len(times) == 18:
+        offset = int.from_bytes(times[0:4], "big", signed=True)
+        pair = bytes(times[4 + 2 * today:6 + 2 * today]).decode("ascii", "replace")
+        print(f"  world time {offset / 3600:+.1f} h, weekdays "
+              f"{bytes(times[4:]).decode('ascii', 'replace')!r} (today = {pair!r})")
+    if alarms and len(alarms) == 33:
+        print("  " + decode_alarms(bytes(alarms))[0])
+    tests = []
+    if bank and len(bank) == DATABANK_COUNT * DATABANK_ENTRY:
+        tests = [(i + 1, k, t) for i, (k, t) in enumerate(databank_entries(bytes(bank)))
+                 if t in DATABANK_TEST_TEXTS]
+        for n, k, t in tests:
+            print(f"  databank entry {n}: type {k} ({DATABANK_TYPES[k] if k < 6 else '?'}) {t!r}")
+    shown = []
+    if faces and len(faces) % 6 == 0:
+        recs = [bytes(faces[i:i + 6]) for i in range(0, len(faces), 6)]
+        shown = sorted((r for r in recs if not r[2]), key=lambda r: r[5])
+        favs = [r[0] for r in recs if r[4]]
+        print(f"  {len(shown)} faces showing, IDs in order: "
+              + ", ".join(str(r[0]) for r in shown) + f"; favourite IDs {favs}")
+
+    print("\nOne tour of the watch. Answer as you go.")
+    typed = _ask(f"Start on the Clock face. Press M through every face until you "
+                 f"are back at the Clock, typing what each one shows, in order, "
+                 f"separated by commas ({len(shown)} expected):")
+    labels = [x.strip() for x in typed.split(",") if x.strip()]
+    if shown and len(labels) == len(shown):
+        print("Face IDs (M order = the order byte):")
+        for r, label in zip(shown, labels):
+            print(f"  ID {r[0]:2d} = {label}")
+    elif shown:
+        print(f"Typed {len(labels)}, expected {len(shown)}: matched by hand later.")
+    _ask(f"On that tour: which face showed the name COBWEB, which showed the "
+         f"weekday (expected {pair}), and did any show a time 1 h off? "
+         "e.g. 'name: NAME face; weekday: clock; 1h: none':")
+    _ask("Did any face look marked as a favourite, or anything else new? "
+         "(Enter = no):")
+    if alarms and len(alarms) == 33:
+        _ask(f"Alarm mode: what time does the main alarm show? (stored "
+             f"{alarms[3]:02d}:{alarms[4]:02d}):")
+    for n, k, t in tests:
+        _ask(f"Databank entry {n} ({t!r}, type {k}): what does the watch show? "
+             "Does a long one scroll?")
+
+
+async def s6_rings(address, args):
+    client, link = await _open(address)
+    names = dict(RINGS_KNOWN)
+    play = list(range(16)) if args.all_rings else RINGS_TO_PLAY
+    try:
+        original = await link.request(T_ALARMS, b"", 4.0)
+        if original is None or len(original) != 33:
+            sys.exit("0x2B did not give 33 bytes, so no alarm is touched.")
+        original = bytes(original)
+        print(f"Playing {len(play)} rings (the rest are named already). Type each "
+              "one's name as the app lists it.\n"
+              "  r = play it again   Enter = nothing played (try r first: the "
+              "watch drops the odd write)")
+        for ring in play:
+            trial = bytearray(original)
+            trial[6] = ring
+            while True:
+                await link.request(T_ALARM_WRITE, alarm_write_payload(trial, preview=True), 6.0)
+                name = _ask(f"Ring {ring}: which one played?")
+                if name != "r":
+                    break
+            if ring in RINGS_KNOWN and name and name.lower() != RINGS_KNOWN[ring].lower():
+                print(f"  ring {ring} was taken to be {RINGS_KNOWN[ring]}: check that")
+            names[ring] = name or "nothing"
+        # Quietly back to its own ring, so the alarm does not wake you to another.
+        await _write_verified(link, T_ALARM_WRITE, alarm_write_payload(original),
+                              T_ALARMS, lambda r: r[6] == original[6])
+    finally:
+        await client.__aexit__(None, None, None)
+    print("\nRing numbers:")
+    for ring in sorted(names):
+        print(f"  {ring:2d}  {names[ring]}")
 
 
 REMOTE_TRIES = [
@@ -2716,7 +2778,7 @@ async def s6_buttons(address, args):
             ack = await link.request(T_REMOTE, payload, 4.0)
             print(f"\nSent {hx(payload)} ({label}): ack {'yes' if ack is not None else 'no'}"
                   + (f", code {link.last_error}" if ack is None and link.last_error else ""))
-            _ask("What happened? (Enter = nothing). Go back to the Clock face "
+            _ask("What happened? (Enter = nothing). Back to the Clock face "
                  "before pressing Enter:")
     finally:
         await client.__aexit__(None, None, None)
@@ -2725,53 +2787,47 @@ async def s6_buttons(address, args):
 async def s6_app(address, args):
     print("Opening the app changes nothing by hand, but the app may rewrite things\n"
           "on connect. A snapshot before and after shows what it sends.")
-    before = await _snapshot_with_retry(address)
+    before = await _snapshot_with_retry(address, FAST_READS)
     if before is None:
         return
     print("\nNow:")
     print("  1. Open the Ollee app and let it connect. Change NOTHING.")
-    print("  2. Answer the questions below from what the app shows.")
+    print("  2. Answer from what the app shows.")
     print("  3. Swipe the app away (phone Bluetooth off if the Deck can't connect).")
-    if "alarms" in S6:
-        _ask(f"Alarms tab: does it show {S6['alarms']}? Type what it shows:")
-    else:
-        _ask("Alarms tab: main alarm time, snooze period, daily alarm 5 time?")
-    if S6.get("databank"):
-        for n, kind, text in S6["databank"]:
-            _ask(f"Databank entry {n} ({text!r}): which type does the app show, "
-                 "and the full text?")
-    else:
-        _ask("Databank: any entry with an odd type or text? Describe, or Enter:")
-    _ask("Faces screen: the order, which are hidden, which is a favourite? "
-         + (f"(the Deck {S6['faces']}) " if "faces" in S6 else "") + "Describe:")
-    _ask("Settings > Time: world time and the weekday names as the app shows "
-         "them (Deck set +1 h and A1 B2 C3 ...):")
-    _ask("Name tag, if the app shows it anywhere (Deck set COBWEB):")
+    _ask("Alarms tab: main alarm time, snooze period, daily alarm 5 time?")
+    _ask("Alarm Sound ••• menu: type the ring names in the order listed, "
+         "separated by commas:")
+    _ask("Databank: the type and full text the app shows for the test entries "
+         "(TYPE 4, TYPE 5, ABCDEFGHIJKLMNOPQRST):")
+    _ask("Faces screen: the order (first few), which are hidden, which is a "
+         "favourite:")
+    _ask("Settings > Time: world time and weekday names as the app shows them:")
+    _ask("Name tag, if the app shows it anywhere:")
     _ask("Swipe the app away now, then Enter:")
-    after = await _snapshot_with_retry(address)
+    after = await _snapshot_with_retry(address, FAST_READS)
     if after is None:
         return
-    changes = diff_snapshots(before, after)
+    S6["after_app"] = after
     print("\nWhat the app rewrote by connecting:")
-    for line in changes or ["  nothing"]:
+    for line in diff_snapshots(before, after) or ["nothing"]:
         print("  " + line)
 
 
 async def s6_settings(address, args):
-    await chime_hunt(address, SETTINGS_ROUNDS, "SETTINGS HUNT", start=args.round)
+    await chime_hunt(address, SETTINGS6_ROUNDS, "SETTINGS HUNT", start=args.round,
+                     first=S6.pop("after_app", None), targets=FAST_READS)
 
 
 async def s6_cleanup(address, args):
     """Per-entry clear of the test databank entries, then what changed overall."""
-    _ask("Make sure the Databank is NOT open on the watch, then Enter:")
+    _ask("Databank NOT open on the watch? Then Enter:")
     client, link = await _open(address)
+    cleared = []
     try:
         bank = await _read_databank(link)
         if bank is None or len(bank) != DATABANK_COUNT * DATABANK_ENTRY:
             sys.exit("Could not read a 220-byte databank, so nothing is written.")
-        entries = databank_entries(bank)
-        cleared = []
-        for i, (kind, text) in enumerate(entries):
+        for i, (kind, text) in enumerate(databank_entries(bank)):
             if text not in DATABANK_TEST_TEXTS:
                 continue
             lo, hi = i * DATABANK_ENTRY, (i + 1) * DATABANK_ENTRY
@@ -2785,9 +2841,12 @@ async def s6_cleanup(address, args):
             print("No test entries left in the databank.")
     finally:
         await client.__aexit__(None, None, None)
+    if os.path.exists(APPLIED6):
+        os.remove(APPLIED6)
     if cleared:
-        _ask(f"Databank: are entries {', '.join(map(str, cleared))} blank or gone, "
-             "and the rest as before? [y/n]")
+        S6_UNDO[:] = [x for x in S6_UNDO if not x.startswith("Databank entry")]
+        _ask(f"Databank: entries {', '.join(map(str, cleared))} blank or gone, the "
+             "rest as before? [y/n]")
     if os.path.exists(START6):
         print("\nEverything that now differs from the start of the session:")
         now = await _snapshot_with_retry(address)
@@ -2796,28 +2855,30 @@ async def s6_cleanup(address, args):
                 print("  " + line)
 
 
+# (name, title, function, in the full run)
 SESSION6_STEPS = [
-    ("keepalive", "Bluetooth keep-alive: 5 minutes hands-off", s6_keepalive),
-    ("clock", "Set-time layout (sets the clock right itself)", s6_clock),
-    ("name", "Name tag -> COBWEB", s6_name),
-    ("time", "World time +1 h and test weekday names", s6_time),
-    ("alarms", "Alarm write: minutes +1, snooze +1", s6_alarms),
-    ("rings", "Name rings 0-15", s6_rings),
-    ("databank", "Types 4 and 5, a 20-letter entry", s6_databank),
-    ("faces", "Face names, reorder, hide, favourite", s6_faces),
-    ("buttons", "Six remote button codes", s6_buttons),
-    ("app", "Open the app, change nothing: what it shows and rewrites", s6_app),
-    ("settings", "Settings rounds in the app", s6_settings),
-    ("cleanup", "Clear the test entries, list everything changed", s6_cleanup),
+    ("clock", "Set-time layout (sets the clock right itself)", s6_clock, True),
+    ("writes", "All Deck writes, one connection, no questions", s6_writes, True),
+    ("look", "One tour of the watch for all of them", s6_look, True),
+    ("rings", "Name the unnamed rings", s6_rings, True),
+    ("buttons", "Six remote button codes", s6_buttons, True),
+    ("app", "Open the app, change nothing: what it shows and rewrites", s6_app, True),
+    ("settings", "Settings rounds in the app", s6_settings, True),
+    ("cleanup", "Clear the test entries, list everything changed", s6_cleanup, True),
+    ("keepalive", "Bluetooth keep-alive, 5 min (optional)", s6_keepalive, False),
 ]
 
 
 async def cmd_session6(args):
     import datetime
-    ids = [step[0] for step in SESSION6_STEPS]
+    ids = [s[0] for s in SESSION6_STEPS]
+    full = [s[0] for s in SESSION6_STEPS if s[3]]
     if args.list:
-        for n, (ident, title, _) in enumerate(SESSION6_STEPS, start=1):
-            print(f"  {n:2d}  {ident:<10} {title}")
+        for n, (ident, title, _, default) in enumerate(SESSION6_STEPS, start=1):
+            print(f"  {n:2d}  {ident:<10} {title}" + ("" if default else "  [--only]"))
+        print("\nSettings rounds (--round N):")
+        for n, r in enumerate(SETTINGS6_ROUNDS, start=1):
+            print(f"  {n:2d}  {r}")
         return
     if not args.address:
         sys.exit("Give the watch address: session6 00:80:E1:...")
@@ -2827,33 +2888,34 @@ async def cmd_session6(args):
         if wrong:
             sys.exit(f"No step called {', '.join(wrong)}. Steps: {', '.join(ids)}")
     elif args.start:
-        if args.start not in ids:
-            sys.exit(f"No step called {args.start}. Steps: {', '.join(ids)}")
-        chosen = ids[ids.index(args.start):]
+        if args.start not in full:
+            sys.exit(f"No step called {args.start}. Steps: {', '.join(full)}")
+        chosen = full[full.index(args.start):]
     else:
-        chosen = ids
+        chosen = full
     _bleak()
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M")
-    tag = "" if chosen == ids else "-" + "-".join(chosen[:3])
+    tag = "" if chosen == full else "-" + "-".join(chosen[:3])
     path = os.path.expanduser(f"~/ollee-report6-{stamp}{tag}.txt")
     screen = sys.stdout
     report = open(path, "w")
     sys.stdout = _Tee(screen, report)
     results = []
     address = args.address
-    steps = {ident: (title, fn) for ident, title, fn in SESSION6_STEPS}
+    steps = {s[0]: (s[1], s[2]) for s in SESSION6_STEPS}
     try:
         print(f"Ollee session 6 report {stamp}, watch {address}")
         print("Steps: " + ", ".join(chosen))
         print("Phone: Ollee app swiped away (phone Bluetooth off if the Deck "
               "cannot connect).\nNothing is put back; the list at the end says "
               "what to fix in the app.")
-        if chosen == ids:
+        if chosen == full:
             print("\nStarting snapshot (reads only), so the end can list every change.")
             shot = await _snapshot_with_retry(address)
             if shot is not None:
                 _save_snapshot(shot, START6)
-        stop = False
+            if os.path.exists(APPLIED6):
+                os.remove(APPLIED6)
         for n, ident in enumerate(chosen, start=1):
             title, fn = steps[ident]
             label = f"{n}/{len(chosen)} {ident}: {title}"
@@ -2861,13 +2923,12 @@ async def cmd_session6(args):
                 await _stage(label, lambda f=fn: f(address, args), results)
                 choice = _ask("Enter = next step, r = redo this step, q = stop here:")
                 if choice != "r":
-                    stop = choice == "q"
                     break
                 label = f"{n}/{len(chosen)} {ident} (redo): {title}"
-            if stop:
-                rest = chosen[n:]
+            if choice == "q":
+                rest = [x for x in chosen[n:]]
                 if rest:
-                    print(f"\nStopped. To carry on later: session6 ADDRESS --from {rest[0]}")
+                    print(f"\nStopped. To carry on: session6 ADDRESS --from {rest[0]}")
                 break
 
         print("\n" + "=" * 60)
@@ -3340,6 +3401,8 @@ def main():
                    help="start at this step and run the rest")
     p.add_argument("--round", type=int, default=1, metavar="N",
                    help="settings step: start at round N")
+    p.add_argument("--all-rings", action="store_true",
+                   help="rings step: play all 16, not just the unnamed ones")
     p.add_argument("--list", action="store_true", help="list the steps")
     p.set_defaults(run=cmd_session6)
 
