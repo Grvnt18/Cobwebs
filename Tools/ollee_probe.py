@@ -2490,8 +2490,9 @@ SETTINGS6_PAIRS = [
 SETTINGS_HINTS = dict(SETTINGS6_PAIRS)
 _P = [p[0] for p in SETTINGS6_PAIRS]
 SETTINGS6_ROUNDS = [f"{_P[i]}  AND  {_P[i + 1]}" for i in range(0, len(_P), 2)] + [
-    "Power profile: any other choice  AND  Timer tab: change the timer length  "
-    "AND  Activity and Health: change pulsometer beats",
+    # Pulsometer beats needs no round: 0x30 byte 4 holds the count itself
+    # (0x14 = 20, as the app shows), and 0x31 writes it.
+    "Power profile: any other choice  AND  Timer tab: change the timer length",
 ]
 
 

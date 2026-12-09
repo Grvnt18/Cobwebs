@@ -564,6 +564,9 @@ were set on the watch when the screenshots were taken.
 | System sounds volume | Max, Level 2, **Level 1**, Off |
 | Snooze period (alarm byte 7, minutes) | 3, 5, **10**, 15, 30 |
 | Name tag | six characters; hold ALARM on the Clock face to see it |
+| Pulsometer target beats (`0x30` byte 4, the count itself) | 5, 10, **20**, 30 |
+| Steps goal (`0x30` bytes 0–3, u32 big-endian) | free number, **5,000** |
+| Temperature units | Fahrenheit / Celsius; shown in the app, not yet seen in a read |
 
 Leads from the 7 Dec read `02 1f 3b 0d | 00 00 00 05 ff 00 ff 00 00 00 00 98 00`:
 
