@@ -421,7 +421,7 @@ SETTINGS_ROUNDS = [
 
 
 async def chime_hunt(address, rounds=None, title="CHIME HUNT", start=1,
-                     first=None, targets=None):
+                     first=None, targets=None, explain=None):
     """Guided rounds: change one thing in the app, see which bytes moved.
     `first` reuses a snapshot just taken; `targets` limits the reads."""
     rounds = list(rounds or CHIME_ROUNDS)[start - 1:]
@@ -444,7 +444,8 @@ async def chime_hunt(address, rounds=None, title="CHIME HUNT", start=1,
         if "test tone 2" in suggestion:
             print(f"  Test tone 2: {TEST_TONE_2}")
         print("  1. Open the Ollee app and let it connect.")
-        print("  2. Make that ONE change and let the app send it to the watch.")
+        print("  2. Make that change (or both, when a round names two) and let")
+        print("     the app send it to the watch.")
         print("  3. Swipe the Ollee app away. If the Deck then cannot connect,")
         print("     turn phone Bluetooth off too (and keep doing that).")
         print("  Note the old and new value as the app shows them, e.g. 12h -> 24h.")
@@ -467,6 +468,8 @@ async def chime_hunt(address, rounds=None, title="CHIME HUNT", start=1,
                 print("  " + line)
         else:
             print("  nothing changed in any read")
+        if explain is not None:
+            explain(what, previous, current)
         hits = [t for t in melody_hits(current) if t not in melody_hits(previous)]
         if hits:
             print("  MELODY TEXT FOUND in " + ", ".join(f"0x{t:02X}" for t in hits))
@@ -664,6 +667,8 @@ ALARM_PREVIEW_AT = 8
 # The daily alarms as first read on 3 Dec, before any test touched them.
 DAILY_AS_FIRST_READ = bytes.fromhex("0700000c" "0b120006" "0b120008" "0b120007" "0b120005")
 DAYS = ["", "Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]
+# The app's snooze period menu; byte 7 holds the minutes themselves.
+SNOOZE_OPTIONS = [3, 5, 10, 15, 30]
 # Ring numbers (alarm byte 6, daily alarm chime bytes): the app's Alarm Chime
 # list in order, Custom last. Confirmed 9 Dec against nine numbers heard or
 # picked on the watch.
@@ -2462,11 +2467,58 @@ WEEKDAYS_TEST = b"A1B2C3D4E5F6G7"
 RINGS_KNOWN = dict(enumerate(RING_NAMES))
 # Spot check only: three numbers named from the list alone.
 RINGS_TO_PLAY = [1, 9, 14]
-# Settings rounds for session 6: one per picker. The third time format and
-# the Time page are left out (the weekday names and world time are 0x35,
-# which the writes step maps directly).
-SETTINGS6_ROUNDS = [r for r in SETTINGS_ROUNDS
-                    if "remaining choice" not in r and "Settings > Time:" not in r]
+# Settings rounds for session 6, from the app's own menus (9 Dec). Each round
+# changes two pickers to targets chosen so the (old -> new) byte values cannot
+# be confused between them, whichever encoding the watch uses: menu index,
+# or the value itself (seconds, hour, level). So one app visit maps two.
+# Read on 7 Dec: 02 1f 3b 0d | 00 00 00 05 ff 00 ff 00 00 00 00 98 00
+SETTINGS6_PAIRS = [
+    ("Time format: Toggle -> 24H", [(0, 2, "menu index"), (0, 1, "12h/24h")]),
+    ("Auto sleep period: 5 s -> 60 s", [(5, 60, "seconds"), (0, 3, "menu index")]),
+    ("Weekday display: Weekday -> Month number", [(0, 2, "menu index")]),
+    ("Nightly deep sleep: Off -> 13:00",
+     [(0xFF, 13, "hour, ff = off"), (0, 14, "menu index"), (0, 13, "hour, 0 = off?")]),
+    ("LIGHT button: Toggle -> 5 seconds",
+     [(0xFF, 5, "seconds, ff = toggle"), (6, 4, "menu index"), (0, 5, "seconds, 0 = toggle")]),
+    ("Alarm volume: Max -> Level 5", [(7, 5, "level, Off = 0"), (0, 2, "menu index")]),
+    ("Backlight brightness: Max -> Level 3", [(4, 3, "level, Off = 0"), (0, 1, "menu index")]),
+    ("Hourly chime and timer volume: Level 4 -> Level 6",
+     [(4, 6, "level, Off = 0"), (3, 1, "menu index")]),
+    ("Favorite shortcut: Hold L -> Double Press L", [(0, 1, "menu index")]),
+    ("System sounds volume: Level 1 -> Level 2", [(1, 2, "level, Off = 0"), (2, 1, "menu index")]),
+]
+SETTINGS_HINTS = dict(SETTINGS6_PAIRS)
+_P = [p[0] for p in SETTINGS6_PAIRS]
+SETTINGS6_ROUNDS = [f"{_P[i]}  AND  {_P[i + 1]}" for i in range(0, len(_P), 2)] + [
+    "Power profile: any other choice  AND  Timer tab: change the timer length  "
+    "AND  Activity and Health: change pulsometer beats",
+]
+
+
+def explain_settings(suggestion, before, after):
+    """Name the settings byte each picker landed in, from SETTINGS_HINTS."""
+    old = before.get(T_CONFIG, (None, None))
+    new = after.get(T_CONFIG, (None, None))
+    if old[0] != "data" or new[0] != "data" or len(old[1]) != len(new[1]):
+        return
+    moved = [(i, x, y) for i, (x, y) in enumerate(zip(old[1], new[1])) if x != y and i >= 4]
+    names = [n for n in SETTINGS_HINTS if n in suggestion]
+    for name in names:
+        hits = [(i, x, y, enc) for i, x, y in moved
+                for (a, b, enc) in SETTINGS_HINTS[name] if (x, y) == (a, b)]
+        if hits:
+            for i, x, y, enc in hits:
+                print(f"  => {name.split(':')[0]} is settings byte {i} ({enc}: {x:02x} -> {y:02x})")
+        else:
+            print(f"  => {name.split(':')[0]}: no byte matched; maybe packed bits, "
+                  "see the bit lines above")
+    if names and moved and not any(
+            (x, y) == (a, b) for _, x, y in moved for n in names
+            for (a, b, _e) in SETTINGS_HINTS[n]):
+        print("  (nothing matched: if the app showed different starting values, type r "
+              "and redo the round with what you actually changed)")
+
+
 # Reads that settings rounds can move. The full sweep (unknown targets too)
 # runs only at the start and the end.
 FAST_READS = SNAPSHOT_READS
@@ -2557,12 +2609,12 @@ async def _w_alarms(link, applied):
         return
     new = bytearray(original)
     new[4] = (new[4] + 1) % 60                    # main alarm minute
-    new[7] = new[7] + 1 if new[7] < 30 else 5     # snooze period
+    new[7] = next((m for m in SNOOZE_OPTIONS if m > new[7]), SNOOZE_OPTIONS[0])
     new[29] = (new[29] + 1) % 60                  # daily 5 minute
     new = bytes(new)
     got, ok = await _write_verified(link, T_ALARM_WRITE, alarm_write_payload(new),
                                     T_ALARMS, lambda r: r[:32] == new[:32])
-    print(f"Alarms, one write (main minute +1, snooze +1, daily 5 minute +1; "
+    print(f"Alarms, one write (main minute +1, snooze next option, daily 5 minute +1; "
           f"on/off untouched): {_verdict(ok)}")
     for a, b in zip(decode_alarms(original), decode_alarms(got or b"")):
         print(f"  {a}" if a == b else f"  {a}\n    -> {b}")
@@ -2716,9 +2768,10 @@ async def s6_look(address, args):
             print(f"  ID {r[0]:2d} = {label}")
     elif shown:
         print(f"Typed {len(labels)}, expected {len(shown)}: matched by hand later.")
-    _ask(f"On that tour: which face showed the name COBWEB, which showed the "
-         f"weekday (expected {pair}), and did any show a time 1 h off? "
-         "e.g. 'name: NAME face; weekday: clock; 1h: none':")
+    _ask(f"Clock face: what does the weekday show (expected {pair})? Then HOLD "
+         "ALARM on the Clock face: does the name tag say COBWEB?")
+    _ask("World Time face: is it one hour later than before? (yes / no / "
+         "what it shows):")
     _ask("Did any face look marked as a favourite, or anything else new? "
          "(Enter = no):")
     if alarms and len(alarms) == 33:
@@ -2823,7 +2876,8 @@ async def s6_app(address, args):
 
 async def s6_settings(address, args):
     await chime_hunt(address, SETTINGS6_ROUNDS, "SETTINGS HUNT", start=args.round,
-                     first=S6.pop("after_app", None), targets=FAST_READS)
+                     first=S6.pop("after_app", None), targets=FAST_READS,
+                     explain=explain_settings)
 
 
 async def s6_cleanup(address, args):

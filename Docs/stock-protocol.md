@@ -544,6 +544,44 @@ index:
 
 Alarm on/off states as read on 7 Dec are the wearer's own choices.
 
+### The app's settings menus (9 Dec)
+
+Option lists exactly as the app shows them, top to bottom. Values in bold
+were set on the watch when the screenshots were taken.
+
+| Setting | Options |
+| --- | --- |
+| Time format | **Toggle**, AM/PM, 24H (Toggle: ALARM on the Clock face switches) |
+| Weekday display | **Weekday**, Month name, Month number, Toggle |
+| Weekday format | two letters per day, Monday first (`0x35` bytes 4–17) |
+| Nightly deep sleep | **Off**, 0:00, 1:00 … 23:00 |
+| Auto sleep period | **5**, 10, 30, 60, 120 seconds |
+| Favorite shortcut | **Hold L**, Double Press L |
+| LIGHT button | Hold only, 1, 2, 3, 5, 10 seconds, **Toggle** |
+| Backlight brightness | **Max**, Level 3, Level 2, Level 1, Off |
+| Alarm volume | **Max**, Level 6 … Level 1, Off |
+| Hourly chime and timer volume | Max, Level 6, Level 5, **Level 4** … Level 1, Off |
+| System sounds volume | Max, Level 2, **Level 1**, Off |
+| Snooze period (alarm byte 7, minutes) | 3, 5, **10**, 15, 30 |
+| Name tag | six characters; hold ALARM on the Clock face to see it |
+
+Leads from the 7 Dec read `02 1f 3b 0d | 00 00 00 05 ff 00 ff 00 00 00 00 98 00`:
+
+- Byte 0 `0x02`: **EL Bluetooth Safe Mode is on**, which explains why the
+  remote LIGHT (`0x38 00 00 01`) did nothing.
+- Byte 7 `05` = Auto sleep period 5 seconds, so likely seconds as-is.
+- Bytes 8 and 10 `ff`: Nightly deep sleep "Off" and LIGHT "Toggle" are the
+  likely owners.
+- Byte 15 `98` may pack the volumes.
+
+Session 6's settings rounds change two pickers per app visit, to targets whose
+old → new values cannot be confused under either encoding (menu index or the
+value itself), and the probe names the byte for each.
+
+Other app-side settings not yet located: Location & Tide (a location and a
+lunitidal interval the app sends), World time (the World Time face, `0x34`),
+Sync clock now (`0x23`).
+
 **Custom chime:** sending a new melody changed no readable byte; changing the
 instrument changed alarm byte 32. The melody upload command is still unknown,
 with `0x43` the best candidate; a capture of the app settles it, as it does
