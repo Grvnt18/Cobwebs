@@ -488,15 +488,27 @@ The `0x2B` read, mapped from the Ollee app:
 | 2 | snooze on |
 | 3, 4 | main alarm hour, minute |
 | 5 | days: bit 1 Mon … bit 6 Sat, bit 7 Sun |
-| 6 | alarm chime: 0 Classic, 2 Westminster, 4 Wire, 15 Custom |
+| 6 | alarm chime, ring number (table below) |
 | 7 | snooze period, minutes |
 | 8–10 | hourly chime hours, bit *n* = hour *n*, little-endian (`ff 1f 00` = 12 AM–12 PM) |
 | 11 | `ff` so far |
 | 12–31 | five daily alarms: hour, minute, on, chime |
 | 32 | custom chime instrument (2 → 7 when set to E. guitar) |
 
+**Ring numbers** (byte 6 and each daily alarm's chime byte) follow the app's
+Alarm Chime list top to bottom, with Custom, which the app lists first, stored
+as 15. The nine numbers seen on the watch before the list was read (0, 2, 4,
+5–8, 12, 15) all match it.
+
+| # | Ring | # | Ring | # | Ring | # | Ring |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 0 | Classic | 4 | Wire | 8 | Dinosaur | 12 | Blocks |
+| 1 | Breeze | 5 | Plumber | 9 | Superman | 13 | Ghosts |
+| 2 | Westminster | 6 | Indy | 10 | Tequila | 14 | Sand |
+| 3 | Retro | 7 | Galactic | 11 | Beethoven | 15 | Custom |
+
 **Play-now works:** byte 8 = 1 with chime 2 played Westminster. Any ring can be
-previewed; `test_rings` names them all.
+previewed, which is how the app's "Try chime" works.
 
 **Writes are sometimes dropped,** usually the first after the link has sat
 idle while the wearer looks at the watch. Every write is now verified by

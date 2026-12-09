@@ -664,6 +664,16 @@ ALARM_PREVIEW_AT = 8
 # The daily alarms as first read on 3 Dec, before any test touched them.
 DAILY_AS_FIRST_READ = bytes.fromhex("0700000c" "0b120006" "0b120008" "0b120007" "0b120005")
 DAYS = ["", "Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]
+# Ring numbers (alarm byte 6, daily alarm chime bytes): the app's Alarm Chime
+# list in order, Custom last. Confirmed 9 Dec against nine numbers heard or
+# picked on the watch.
+RING_NAMES = ["Classic", "Breeze", "Westminster", "Retro", "Wire", "Plumber",
+              "Indy", "Galactic", "Dinosaur", "Superman", "Tequila", "Beethoven",
+              "Blocks", "Ghosts", "Sand", "Custom"]
+
+
+def ring_name(n):
+    return RING_NAMES[n] if 0 <= n < len(RING_NAMES) else f"ring {n}"
 
 
 def alarm_write_payload(read_record, preview=False):
@@ -679,12 +689,12 @@ def decode_alarms(r):
     hours = int.from_bytes(r[8:11], "little")
     on_hours = [h for h in range(24) if hours >> h & 1]
     lines = [f"main alarm {r[3]:02d}:{r[4]:02d} {'ON' if r[0] else 'off'}, days {days}, "
-             f"chime {r[6]}, snooze {'on' if r[2] else 'off'} {r[7]} min",
+             f"chime {r[6]} {ring_name(r[6])}, snooze {'on' if r[2] else 'off'} {r[7]} min",
              f"hourly chime {'ON' if r[1] else 'off'}, hours {on_hours}",
              f"custom chime instrument {r[32]}"]
     for n in range(5):
         h, m, on, chime = r[12 + 4 * n:16 + 4 * n]
-        lines.append(f"daily {n + 1}: {h:02d}:{m:02d} {'ON' if on else 'off'} chime {chime}")
+        lines.append(f"daily {n + 1}: {h:02d}:{m:02d} {'ON' if on else 'off'} chime {chime} {ring_name(chime)}")
     return lines
 
 
@@ -2446,12 +2456,12 @@ DATABANK_TYPES = ["none", "phone", "list", "note", "reminder", "password"]
 # Weekday names, two letters each, Monday first. Letter + digit, so whichever
 # pair the watch shows names the day it picked.
 WEEKDAYS_TEST = b"A1B2C3D4E5F6G7"
-# Ring numbers already named: 0/2/4/15 played or picked in the app; 5-8 and
-# 12 are the daily alarm slots, which the app names after their rings.
-RINGS_KNOWN = {0: "Classic", 2: "Westminster", 4: "Wire", 5: "Plumber",
-               6: "Indy", 7: "Galactic", 8: "Dinosaur", 12: "Blocks", 15: "Custom"}
-# The unnamed ones, plus two known ones as a check on the daily-slot names.
-RINGS_TO_PLAY = [1, 3, 9, 10, 11, 13, 14, 5, 12]
+# Ring numbers = the app's Alarm Chime list, top to bottom, with Custom
+# (listed first in the app) stored as 15. The nine numbers seen on the watch
+# before the list was read all match it.
+RINGS_KNOWN = dict(enumerate(RING_NAMES))
+# Spot check only: three numbers named from the list alone.
+RINGS_TO_PLAY = [1, 9, 14]
 # Settings rounds for session 6: one per picker. The third time format and
 # the Time page are left out (the weekday names and world time are 0x35,
 # which the writes step maps directly).
@@ -2728,8 +2738,8 @@ async def s6_rings(address, args):
         if original is None or len(original) != 33:
             sys.exit("0x2B did not give 33 bytes, so no alarm is touched.")
         original = bytes(original)
-        print(f"Playing {len(play)} rings (the rest are named already). Type each "
-              "one's name as the app lists it.\n"
+        print(f"Spot check of {len(play)} rings named from the app's list "
+              "(--all-rings plays all 16). Type each one's name.\n"
               "  r = play it again   Enter = nothing played (try r first: the "
               "watch drops the odd write)")
         for ring in play:
@@ -2795,8 +2805,6 @@ async def s6_app(address, args):
     print("  2. Answer from what the app shows.")
     print("  3. Swipe the app away (phone Bluetooth off if the Deck can't connect).")
     _ask("Alarms tab: main alarm time, snooze period, daily alarm 5 time?")
-    _ask("Alarm Sound ••• menu: type the ring names in the order listed, "
-         "separated by commas:")
     _ask("Databank: the type and full text the app shows for the test entries "
          "(TYPE 4, TYPE 5, ABCDEFGHIJKLMNOPQRST):")
     _ask("Faces screen: the order (first few), which are hidden, which is a "
@@ -2860,7 +2868,7 @@ SESSION6_STEPS = [
     ("clock", "Set-time layout (sets the clock right itself)", s6_clock, True),
     ("writes", "All Deck writes, one connection, no questions", s6_writes, True),
     ("look", "One tour of the watch for all of them", s6_look, True),
-    ("rings", "Name the unnamed rings", s6_rings, True),
+    ("rings", "Spot-check three ring names (optional)", s6_rings, False),
     ("buttons", "Six remote button codes", s6_buttons, True),
     ("app", "Open the app, change nothing: what it shows and rewrites", s6_app, True),
     ("settings", "Settings rounds in the app", s6_settings, True),
