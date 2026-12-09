@@ -610,8 +610,12 @@ byte**: the next run repeats it from the Time Settings page.
 Night mode DND on, Motion off, Auto sleep off and deep sleep off, and stored
 nothing of its own.
 
-**`0x2C` is probably the timer:** byte 1 went `0f` → `0a` when the timer
-length changed (15 → 10 minutes, to confirm from a screenshot).
+**`0x2C` is the timer:** `00 0a 00 00` with the app showing 00 h 10 min
+00 s, so hours, minutes, seconds, then one byte still unknown (perhaps
+Interval timer mode). Earlier reads `01 00 00 00` (1 hour) and `00 0f 00 00`
+(15 minutes) fit. The Timer tab also has "Start timer from app", "Interval
+timer mode" and five interval presets (1, 3, 1, 3 and 1 minutes, the last
+called "Interval Stop"); where those live is not yet known.
 
 **`0x38` remote buttons** are three bytes, one per button, A, M, LIGHT;
 1 = short press, 3 = long press. `00 01 00` pressed M (next face),

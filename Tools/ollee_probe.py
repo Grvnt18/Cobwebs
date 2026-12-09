@@ -240,7 +240,8 @@ SNAPSHOT_LABELS = {
     0x2B: _alarm_label,
     0x32: lambda o: SETTINGS_BYTES.get(o, f"settings bit byte {o}" if o < 4
                                        else f"settings picker byte {o}"),
-    0x2C: lambda o: "timer minutes?" if o == 1 else "",
+    0x2C: lambda o: ("timer hours", "timer minutes", "timer seconds",
+                     "timer byte 3 (interval mode?)")[o] if o < 4 else "",
 }
 
 # Settings picker bytes, mapped 9 Dec from the app's menus. Menu index means
@@ -472,7 +473,13 @@ async def chime_hunt(address, rounds=None, title="CHIME HUNT", start=1,
     number = start - 1
     while True:
         number += 1
-        suggestion = rounds.pop(0) if rounds else "anything else, or d to finish"
+        if not rounds:
+            extra = _ask("Planned rounds done. Type something else to change for one "
+                         "more round, or Enter to finish:")
+            if not extra:
+                break
+            rounds.append(extra)
+        suggestion = rounds.pop(0)
         print("\n" + "-" * 60)
         if "  AND  " in suggestion:
             print(f"Round {number}. Make ALL of these changes in one visit:")
@@ -490,7 +497,8 @@ async def chime_hunt(address, rounds=None, title="CHIME HUNT", start=1,
         print("  Changed something else by mistake? Type what you really changed:")
         print("  every change is useful.")
         if "Timer tab" in suggestion:
-            _media("SCREENSHOT: the Timer tab before AND after the change")
+            _media("SCREENSHOT: the Timer tab before AND after the change, "
+                   "including the Presets / Intervals list")
         if during is not None:
             during(number)
         what = _ask("Type what you changed, old -> new (Enter = the suggestion, "
@@ -1802,7 +1810,7 @@ KNOWN_TARGETS = {
     0x3E: "forge write slot name", 0x3F: "forge read version",
     0x40: "forge write version", 0x41: "forge script chunk",
     0x27: "history count", 0x28: "history record",
-    0x2C: "unknown read", 0x2D: "action, no payload",
+    0x2C: "read timer", 0x2D: "action, no payload",
     0x30: "read activity settings", 0x31: "write activity settings",
     0x34: "write time display", 0x35: "read time display",
     0x3B: "write databank", 0x3C: "read databank",
@@ -2549,7 +2557,8 @@ SETTINGS6_VISITS = [
      ("Favorite shortcut: Double Press L -> Hold L", [(1, 0, "menu index")])],
     [("Time format: 24H -> AM/PM", [(2, 1, "menu index"), (1, 0, "12h/24h")]),
      ("LIGHT button: 2 seconds -> Hold only", [(2, 0, "seconds / menu index")]),
-     ("Timer tab: change the timer length (note old -> new)", [])],
+     ("Timer tab: set the timer to 01 h 02 min 03 sec AND turn Interval timer "
+      "mode on", [])],
 ]
 SETTINGS_HINTS = {name: hints for visit in SETTINGS6_VISITS for name, hints in visit}
 SETTINGS6_ROUNDS = ["  AND  ".join(name for name, _ in visit) for visit in SETTINGS6_VISITS]
@@ -2600,6 +2609,17 @@ def _undo(what, was, now):
 
 
 S6_MEDIA = []    # screenshots and videos the run asked for, listed at the end
+
+
+# What each step will ask you to record, said before the run starts.
+MEDIA_BY_STEP = {
+    "look": ["VIDEO: every face, pressing M from the Clock face back to the Clock",
+             "SCREENSHOT: the databank test entries on the watch and in the app"],
+    "buttons": ["VIDEO (optional): the watch while the button codes are sent"],
+    "settings": ["SCREENSHOT: each app screen you change, before and after",
+                 "SCREENSHOT: the Timer tab before and after (with the presets list)",
+                 "SCREENSHOT: the app's Databank and Faces screens on the first visit"],
+}
 
 
 def _media(what):
@@ -3088,6 +3108,12 @@ async def cmd_session6(args):
         print("Before you start: Ollee app swiped away (phone Bluetooth off if the "
               "Deck cannot connect),\nwatch on the Clock face, Databank not open. "
               "Nothing is put back; the list at the\nend says what to fix in the app.")
+        wanted = [m for ident in chosen for m in MEDIA_BY_STEP.get(ident, [])]
+        if wanted:
+            print("\nHave your phone ready to record. This run will ask for:")
+            for n, what in enumerate(wanted, start=1):
+                print(f"  {n}. {what}")
+            _ask("Phone ready (camera for the watch, screenshots for the app)? Enter:")
         if chosen == full:
             print("\nStarting snapshot (reads only), so the end can list every change.")
             shot = await _snapshot_with_retry(address)
