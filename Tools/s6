@@ -1,0 +1,8 @@
+#!/bin/sh
+# Session 6 in one word. Updates the repo, then runs the probe with whatever
+# you add, e.g.:   ~/Cobwebs/Tools/s6          the whole session
+#                  ~/Cobwebs/Tools/s6 --only look
+# The watch address is remembered after the first run.
+cd "$(dirname "$0")/.." || exit 1
+git pull -q 2>/dev/null || echo "(git pull failed; running the copy you have)"
+exec ./venv/bin/python Tools/ollee_probe.py session6 "$@"

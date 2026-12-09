@@ -421,7 +421,7 @@ SETTINGS_ROUNDS = [
 
 
 async def chime_hunt(address, rounds=None, title="CHIME HUNT", start=1,
-                     first=None, targets=None, explain=None):
+                     first=None, targets=None, explain=None, during=None):
     """Guided rounds: change one thing in the app, see which bytes moved.
     `first` reuses a snapshot just taken; `targets` limits the reads."""
     rounds = list(rounds or CHIME_ROUNDS)[start - 1:]
@@ -440,17 +440,23 @@ async def chime_hunt(address, rounds=None, title="CHIME HUNT", start=1,
         number += 1
         suggestion = rounds.pop(0) if rounds else "anything else, or d to finish"
         print("\n" + "-" * 60)
-        print(f"Round {number}. Suggested change: {suggestion}")
+        if "  AND  " in suggestion:
+            print(f"Round {number}. Make ALL of these changes in one visit:")
+            for part in suggestion.split("  AND  "):
+                print(f"    - {part}")
+        else:
+            print(f"Round {number}. Suggested change: {suggestion}")
         if "test tone 2" in suggestion:
             print(f"  Test tone 2: {TEST_TONE_2}")
         print("  1. Open the Ollee app and let it connect.")
-        print("  2. Make that change (or both, when a round names two) and let")
-        print("     the app send it to the watch.")
+        print("  2. Make every change listed and let the app send them to the watch.")
         print("  3. Swipe the Ollee app away. If the Deck then cannot connect,")
         print("     turn phone Bluetooth off too (and keep doing that).")
         print("  Note the old and new value as the app shows them, e.g. 12h -> 24h.")
         print("  Changed something else by mistake? Type what you really changed:")
         print("  every change is useful.")
+        if during is not None:
+            during(number)
         what = _ask("Type what you changed, old -> new (Enter = the suggestion, "
                     "s = skip this one, d = done):")
         if what == "d":
@@ -2472,28 +2478,30 @@ RINGS_TO_PLAY = [1, 9, 14]
 # be confused between them, whichever encoding the watch uses: menu index,
 # or the value itself (seconds, hour, level). So one app visit maps two.
 # Read on 7 Dec: 02 1f 3b 0d | 00 00 00 05 ff 00 ff 00 00 00 00 98 00
-SETTINGS6_PAIRS = [
-    ("Time format: Toggle -> 24H", [(0, 2, "menu index"), (0, 1, "12h/24h")]),
-    ("Auto sleep period: 5 s -> 60 s", [(5, 60, "seconds"), (0, 3, "menu index")]),
-    ("Weekday display: Weekday -> Month number", [(0, 2, "menu index")]),
-    ("Nightly deep sleep: Off -> 13:00",
-     [(0xFF, 13, "hour, ff = off"), (0, 14, "menu index"), (0, 13, "hour, 0 = off?")]),
-    ("LIGHT button: Toggle -> 5 seconds",
-     [(0xFF, 5, "seconds, ff = toggle"), (6, 4, "menu index"), (0, 5, "seconds, 0 = toggle")]),
-    ("Alarm volume: Max -> Level 5", [(7, 5, "level, Off = 0"), (0, 2, "menu index")]),
-    ("Backlight brightness: Max -> Level 3", [(4, 3, "level, Off = 0"), (0, 1, "menu index")]),
-    ("Hourly chime and timer volume: Level 4 -> Level 6",
-     [(4, 6, "level, Off = 0"), (3, 1, "menu index")]),
-    ("Favorite shortcut: Hold L -> Double Press L", [(0, 1, "menu index")]),
-    ("System sounds volume: Level 1 -> Level 2", [(1, 2, "level, Off = 0"), (2, 1, "menu index")]),
+SETTINGS6_VISITS = [
+    [("Time format: Toggle -> 24H", [(0, 2, "menu index"), (0, 1, "12h/24h")]),
+     ("Auto sleep period: 5 s -> 60 s", [(5, 60, "seconds"), (0, 3, "menu index")]),
+     ("Alarm volume: Max -> Level 3", [(7, 3, "level, Off = 0"), (0, 4, "menu index")])],
+    [("Weekday display: Weekday -> Month number", [(0, 2, "menu index")]),
+     ("Nightly deep sleep: Off -> 13:00",
+      [(0xFF, 13, "hour, ff = off"), (0, 14, "menu index"), (0, 13, "hour, 0 = off?")]),
+     ("Hourly chime and timer volume: Level 4 -> Level 6",
+      [(4, 6, "level, Off = 0"), (3, 1, "menu index")]),
+     ("Favorite shortcut: Hold L -> Double Press L", [(0, 1, "menu index")])],
+    [("LIGHT button: Toggle -> 5 seconds",
+      [(0xFF, 5, "seconds, ff = toggle"), (6, 4, "menu index"), (0, 5, "seconds, 0 = toggle")]),
+     ("Backlight brightness: Max -> Level 3", [(4, 3, "level, Off = 0"), (0, 1, "menu index")]),
+     ("System sounds volume: Level 1 -> Level 2",
+      [(1, 2, "level, Off = 0"), (2, 1, "menu index")])],
+    # Power profile may be a preset that flips several settings, so it goes
+    # alone with the timer (which is likely 0x2C, not the settings block).
+    [("Power profile: any other choice (note old -> new)", []),
+     ("Timer tab: change the timer length (note old -> new)", [])],
 ]
-SETTINGS_HINTS = dict(SETTINGS6_PAIRS)
-_P = [p[0] for p in SETTINGS6_PAIRS]
-SETTINGS6_ROUNDS = [f"{_P[i]}  AND  {_P[i + 1]}" for i in range(0, len(_P), 2)] + [
-    # Pulsometer beats needs no round: 0x30 byte 4 holds the count itself
-    # (0x14 = 20, as the app shows), and 0x31 writes it.
-    "Power profile: any other choice  AND  Timer tab: change the timer length",
-]
+SETTINGS_HINTS = {name: hints for visit in SETTINGS6_VISITS for name, hints in visit}
+SETTINGS6_ROUNDS = ["  AND  ".join(name for name, _ in visit) for visit in SETTINGS6_VISITS]
+# Pulsometer beats needs no round: 0x30 byte 4 holds the count itself
+# (0x14 = 20, as the app shows), and 0x31 writes it.
 
 
 def explain_settings(suggestion, before, after):
@@ -2503,7 +2511,11 @@ def explain_settings(suggestion, before, after):
     if old[0] != "data" or new[0] != "data" or len(old[1]) != len(new[1]):
         return
     moved = [(i, x, y) for i, (x, y) in enumerate(zip(old[1], new[1])) if x != y and i >= 4]
-    names = [n for n in SETTINGS_HINTS if n in suggestion]
+    names = [n for n in SETTINGS_HINTS if n in suggestion and SETTINGS_HINTS[n]]
+    if names and not moved:
+        print("  => the settings block did not move. Did the app send? Type r at the "
+              "next prompt to redo this round.")
+        names = []
     for name in names:
         hits = [(i, x, y, enc) for i, x, y in moved
                 for (a, b, enc) in SETTINGS_HINTS[name] if (x, y) == (a, b)]
@@ -2513,6 +2525,11 @@ def explain_settings(suggestion, before, after):
         else:
             print(f"  => {name.split(':')[0]}: no byte matched; maybe packed bits, "
                   "see the bit lines above")
+    others = [f"0x{t:02X}" for t in sorted(set(before) | set(after))
+              if t != T_CONFIG and before.get(t) != after.get(t)]
+    if others:
+        print(f"  ({', '.join(others)} also changed: the app rewrote "
+              f"{'it' if len(others) == 1 else 'them'} on connect, or the timer)")
     if names and moved and not any(
             (x, y) == (a, b) for _, x, y in moved for n in names
             for (a, b, _e) in SETTINGS_HINTS[n]):
@@ -2706,7 +2723,6 @@ async def _w_faces(link, applied):
 
 async def s6_writes(address, args):
     """Every Deck write in one connection. No questions: `look` asks them."""
-    _ask("Databank NOT open on the watch? Then Enter:")
     applied = _json_load(APPLIED6)
     client, link = await _open(address)
     try:
@@ -2773,14 +2789,13 @@ async def s6_look(address, args):
          "ALARM on the Clock face: does the name tag say COBWEB?")
     _ask("World Time face: is it one hour later than before? (yes / no / "
          "what it shows):")
-    _ask("Did any face look marked as a favourite, or anything else new? "
-         "(Enter = no):")
     if alarms and len(alarms) == 33:
         _ask(f"Alarm mode: what time does the main alarm show? (stored "
              f"{alarms[3]:02d}:{alarms[4]:02d}):")
-    for n, k, t in tests:
-        _ask(f"Databank entry {n} ({t!r}, type {k}): what does the watch show? "
-             "Does a long one scroll?")
+    if tests:
+        _ask("Databank: what do entries " + ", ".join(str(n) for n, _, _ in tests)
+             + " show (" + ", ".join(f"{t!r} type {k}" for _, k, t in tests)
+             + ")? Separate with commas; say if the long one scrolls:")
 
 
 async def s6_rings(address, args):
@@ -2831,14 +2846,19 @@ async def s6_buttons(address, args):
     client, link = await _open(address)
     try:
         config = await link.request(T_CONFIG, b"", 4.0)
+        state = None
         if config:
             byte, mask = CONFIG_MAP["EL Bluetooth Safe Mode"]
             state = "ON" if config[byte] & mask else "off"
             print(f"EL Bluetooth Safe Mode is {state} (when on, the light stays "
                   "off while Bluetooth is busy)")
-        print("0x38 takes three bytes. 00 03 00 went to the Clock. Six more tries.")
+        tries = REMOTE_TRIES
+        if config and state == "ON":
+            tries = [t for t in REMOTE_TRIES if t[0][2] == 0]
+            print("So the LIGHT codes are skipped.")
+        print(f"0x38 takes three bytes. 00 03 00 went to the Clock. {len(tries)} more tries.")
         _ask("Put the watch on the Clock face, then Enter:")
-        for payload, label in REMOTE_TRIES:
+        for payload, label in tries:
             ack = await link.request(T_REMOTE, payload, 4.0)
             print(f"\nSent {hx(payload)} ({label}): ack {'yes' if ack is not None else 'no'}"
                   + (f", code {link.last_error}" if ack is None and link.last_error else ""))
@@ -2875,15 +2895,34 @@ async def s6_app(address, args):
         print("  " + line)
 
 
+def _app_questions(number):
+    """While the app is open on the first visit: how it reads the Deck's writes."""
+    if number != 1:
+        return
+    print("\n  While the app is open (before swiping it away), from what it shows:")
+    _ask("Databank entries 7-9: which type does the app give each, and the full "
+         "text? e.g. 'reminder TYPE 4, password TYPE 5, none ABCDEFGHIJKLMNOPQRST':")
+    _ask("Anything else looking different in the app? Alarms (main 1 min later, "
+         "snooze 15), Faces (order, hidden, favourite), World time, name tag. "
+         "Describe, or Enter:")
+
+
 async def s6_settings(address, args):
+    print("Visit 1 also covers what the app shows and rewrites when it connects:\n"
+          "changes outside the settings block in that round are the app's own.")
     await chime_hunt(address, SETTINGS6_ROUNDS, "SETTINGS HUNT", start=args.round,
                      first=S6.pop("after_app", None), targets=FAST_READS,
-                     explain=explain_settings)
+                     explain=explain_settings,
+                     during=_app_questions if args.round == 1 else None)
+    for name in SETTINGS_HINTS:
+        if "->" in name and SETTINGS_HINTS[name]:
+            setting, change = name.split(":", 1)
+            was, now = (x.strip() for x in change.split("->"))
+            _undo(setting, was, now)
 
 
 async def s6_cleanup(address, args):
     """Per-entry clear of the test databank entries, then what changed overall."""
-    _ask("Databank NOT open on the watch? Then Enter:")
     client, link = await _open(address)
     cleared = []
     try:
@@ -2918,14 +2957,16 @@ async def s6_cleanup(address, args):
                 print("  " + line)
 
 
-# (name, title, function, in the full run)
+# (name, title, function, in the full run). clock and writes ask nothing, so
+# they run straight on; rerun them with --only if one reports a MISMATCH.
+AUTOMATIC6 = {"clock", "writes"}
 SESSION6_STEPS = [
     ("clock", "Set-time layout (sets the clock right itself)", s6_clock, True),
     ("writes", "All Deck writes, one connection, no questions", s6_writes, True),
     ("look", "One tour of the watch for all of them", s6_look, True),
     ("rings", "Spot-check three ring names (optional)", s6_rings, False),
-    ("buttons", "Six remote button codes", s6_buttons, True),
-    ("app", "Open the app, change nothing: what it shows and rewrites", s6_app, True),
+    ("buttons", "Remote button codes", s6_buttons, True),
+    ("app", "App visit with no change (settings visit 1 covers it)", s6_app, False),
     ("settings", "Settings rounds in the app", s6_settings, True),
     ("cleanup", "Clear the test entries, list everything changed", s6_cleanup, True),
     ("keepalive", "Bluetooth keep-alive, 5 min (optional)", s6_keepalive, False),
@@ -2943,8 +2984,15 @@ async def cmd_session6(args):
         for n, r in enumerate(SETTINGS6_ROUNDS, start=1):
             print(f"  {n:2d}  {r}")
         return
-    if not args.address:
-        sys.exit("Give the watch address: session6 00:80:E1:...")
+    remembered = os.path.expanduser("~/.ollee-address")
+    if args.address:
+        with open(remembered, "w") as f:
+            f.write(args.address.strip() + "\n")
+    elif os.path.exists(remembered):
+        args.address = open(remembered).read().strip()
+    else:
+        sys.exit("Give the watch address once: session6 00:80:E1:... "
+                 "(it is remembered after that)")
     if args.only:
         chosen = [x.strip().lower() for x in args.only.split(",") if x.strip()]
         wrong = [x for x in chosen if x not in ids]
@@ -2969,9 +3017,9 @@ async def cmd_session6(args):
     try:
         print(f"Ollee session 6 report {stamp}, watch {address}")
         print("Steps: " + ", ".join(chosen))
-        print("Phone: Ollee app swiped away (phone Bluetooth off if the Deck "
-              "cannot connect).\nNothing is put back; the list at the end says "
-              "what to fix in the app.")
+        print("Before you start: Ollee app swiped away (phone Bluetooth off if the "
+              "Deck cannot connect),\nwatch on the Clock face, Databank not open. "
+              "Nothing is put back; the list at the\nend says what to fix in the app.")
         if chosen == full:
             print("\nStarting snapshot (reads only), so the end can list every change.")
             shot = await _snapshot_with_retry(address)
@@ -2984,6 +3032,9 @@ async def cmd_session6(args):
             label = f"{n}/{len(chosen)} {ident}: {title}"
             while True:
                 await _stage(label, lambda f=fn: f(address, args), results)
+                if ident in AUTOMATIC6:
+                    choice = ""
+                    break
                 choice = _ask("Enter = next step, r = redo this step, q = stop here:")
                 if choice != "r":
                     break
