@@ -585,6 +585,60 @@ Other app-side settings not yet located: Location & Tide (a location and a
 lunitidal interval the app sends), World time (the World Time face, `0x34`),
 Sync clock now (`0x23`).
 
+### Session 6 results (9 Dec)
+
+**Settings block `0x32`, picker bytes** — decoded from the app's menus:
+
+| Byte | Setting | Encoding |
+| --- | --- | --- |
+| 7 | Auto sleep period | seconds (`05` → `3c` for 5 → 60 s) |
+| 12 | Backlight brightness | menu index, Max = 0 (`00` → `01` for Max → Level 3) |
+| 14 | Nightly deep sleep | 0 = off, else hour + 1 (`0e` = 13:00) |
+| 15 | Volumes | bits 0–2 alarm, 3–5 hourly/timer, 6–7 system; menu index, Max = 0 |
+| 16 | Weekday display | menu index (`02` = Month number) |
+
+Byte 15 went `98` → `9c` → `8c` → `4c` as alarm Max → Level 3, hourly
+Level 4 → Level 6, system Level 1 → Level 2: every step matches.
+
+Tentative bits: byte 0 `0x10` set when Favorite shortcut went to Double
+Press L; byte 2 `0x01` cleared when LIGHT went Toggle → 5 seconds (the
+duration itself was not found). Changing the auto sleep period also turned
+the Auto sleep switch on (byte 3 `0x40`). **Time format did not move any
+byte**: the next run repeats it from the Time Settings page.
+
+**Power profile is a preset, not a setting:** choosing another one flipped
+Night mode DND on, Motion off, Auto sleep off and deep sleep off, and stored
+nothing of its own.
+
+**`0x2C` is probably the timer:** byte 1 went `0f` → `0a` when the timer
+length changed (15 → 10 minutes, to confirm from a screenshot).
+
+**`0x38` remote buttons** are three bytes, one per button, A, M, LIGHT;
+1 = short press, 3 = long press. `00 01 00` pressed M (next face),
+`03 00 00` held A (the wearer saw Bluetooth come on), `00 03 00` holds M
+(home). `01 00 00` and `00 02 00` showed nothing. LIGHT stays dark while EL
+Bluetooth Safe Mode is on.
+
+**Confirmed on the watch:** the name tag write (hold ALARM on the Clock
+face), the weekday names (`C3` on a Wednesday from `A1B2C3…`), and the world
+time offset (the World Time face moved an hour).
+
+**Databank types 4 and 5:** the app showed the texts with the first letter
+replaced, `Reype 4` and `Seype 5`, and listed both under a password subtype.
+Screenshots to follow; the per-entry clear worked for all three entries.
+
+**`0x23` set time:** 8, 10 and 12 bytes all return code 11. The probe now
+tries 8–24 bytes with the correct time, so nothing it sends can set a wrong
+clock, and checks UTC against local.
+
+**Snapshots:** just after connecting, the watch can ignore 20+ requests in a
+row. Snapshots now wait 1.5 s and re-ask anything silent; a silent read is
+never reported as a change.
+
+**Faces:** face 21, a favourite, was hidden by the Deck and was showing
+again before the settings visits; either the app or the firmware refuses to
+hide a favourite. To check against the faces video.
+
 **Custom chime:** sending a new melody changed no readable byte; changing the
 instrument changed alarm byte 32. The melody upload command is still unknown,
 with `0x43` the best candidate; a capture of the app settles it, as it does

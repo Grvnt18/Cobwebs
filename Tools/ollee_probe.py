@@ -238,8 +238,28 @@ def _alarm_label(offset):
 
 SNAPSHOT_LABELS = {
     0x2B: _alarm_label,
-    0x32: lambda o: f"settings bit byte {o}" if o < 4 else f"settings picker byte {o}",
+    0x32: lambda o: SETTINGS_BYTES.get(o, f"settings bit byte {o}" if o < 4
+                                       else f"settings picker byte {o}"),
+    0x2C: lambda o: "timer minutes?" if o == 1 else "",
 }
+
+# Settings picker bytes, mapped 9 Dec from the app's menus. Menu index means
+# the position in the app's list, top = 0.
+SETTINGS_BYTES = {
+    7: "auto sleep period, seconds",
+    12: "backlight brightness, menu index (Max = 0)",
+    14: "nightly deep sleep: 0 = off, else hour + 1",
+    15: "volumes: bits 0-2 alarm, 3-5 hourly/timer, 6-7 system (menu index, Max = 0)",
+    16: "weekday display, menu index",
+}
+
+
+def decode_volumes(b):
+    alarm = ["Max", "Level 6", "Level 5", "Level 4", "Level 3", "Level 2", "Level 1", "Off"]
+    system = ["Max", "Level 2", "Level 1", "Off"]
+    return (f"alarm {alarm[b & 7]}, hourly/timer {alarm[(b >> 3) & 7]}, "
+            f"system {system[b >> 6]}")
+
 
 def _setting_names(byte, mask):
     """Mapped settings whose bit is in `mask` of settings byte `byte`."""
@@ -261,15 +281,26 @@ async def take_snapshot(address, targets=None):
     async with BleakClient(address, timeout=30.0) as client:
         link = Link(client, verbose=False)
         await link.start()
-        for target in targets or snapshot_targets():
-            reply = await link.request(target, b"", 2.5)
-            if reply is not None:
-                shot[target] = ("data", bytes(reply))
-            elif link.last_error is not None:
-                shot[target] = ("error", link.last_error)
-            else:
-                shot[target] = ("silent", None)
-            await asyncio.sleep(0.2)
+        # Just after connecting the watch can ignore requests for a while
+        # (9 Dec: 23 silent replies in a row), so wait a moment, then go
+        # round again for anything that stayed silent.
+        await asyncio.sleep(1.5)
+        pending = list(targets or snapshot_targets())
+        for attempt in range(3):
+            for target in pending:
+                reply = await link.request(target, b"", 2.5)
+                if reply is not None:
+                    shot[target] = ("data", bytes(reply))
+                elif link.last_error is not None:
+                    shot[target] = ("error", link.last_error)
+                else:
+                    shot[target] = ("silent", None)
+                await asyncio.sleep(0.2)
+            pending = [t for t in pending if shot[t][0] == "silent"]
+            if not pending:
+                break
+            print(f"  {len(pending)} read(s) silent; asking again ...")
+            await asyncio.sleep(2.0)
     return shot
 
 
@@ -279,6 +310,9 @@ def diff_snapshots(before, after):
     for target in sorted(set(before) | set(after)):
         old, new = before.get(target), after.get(target)
         if old == new:
+            continue
+        if (old and old[0] == "silent") or (new and new[0] == "silent"):
+            lines.append(f"0x{target:02X}: no answer on one side, not compared")
             continue
         name = KNOWN_TARGETS.get(target, "unknown")
         if old and new and old[0] == new[0] == "data":
@@ -455,6 +489,8 @@ async def chime_hunt(address, rounds=None, title="CHIME HUNT", start=1,
         print("  Note the old and new value as the app shows them, e.g. 12h -> 24h.")
         print("  Changed something else by mistake? Type what you really changed:")
         print("  every change is useful.")
+        if "Timer tab" in suggestion:
+            _media("SCREENSHOT: the Timer tab before AND after the change")
         if during is not None:
             during(number)
         what = _ask("Type what you changed, old -> new (Enter = the suggestion, "
@@ -589,43 +625,63 @@ async def test_time(address):
         drift = local - (utc + offset)
         print(f"Watch clock vs this Deck: {drift:+.1f} s (offset {offset / 3600:+.2f} h)")
 
-        def layouts(when):
-            ms = int((when % 1) * 1000)
-            whole = int(when)
-            return [
-                ("UTC u32, offset i32, ms u16", whole.to_bytes(4, "little")
-                 + offset.to_bytes(4, "little", signed=True) + ms.to_bytes(2, "little")),
-                ("UTC u32, offset i32, ms u32", whole.to_bytes(4, "little")
-                 + offset.to_bytes(4, "little", signed=True) + ms.to_bytes(4, "little")),
-                ("UTC u32, offset i32", whole.to_bytes(4, "little")
-                 + offset.to_bytes(4, "little", signed=True)),
-            ]
+        mode = {"local": False}
 
-        found = None
-        for label, _payload in layouts(_time.time() + 60):
-            payload = dict(layouts(_time.time() + 60))[label]
-            print(f"\nTrying {label}, one minute ahead ...")
-            ack = await link.request(T_SET_TIME, payload, 4.0)
-            await asyncio.sleep(1.0)
+        def payload(when, length):
+            # The right time and offset first, so an accepted length can only
+            # set the correct time; anything after is zero. 0x24 reports local
+            # wall time, so 0x23 may want UTC or local: try UTC, check, switch.
+            epoch = int(when + (offset if mode["local"] else 0))
+            body = epoch.to_bytes(4, "little") + offset.to_bytes(4, "little", signed=True)
+            return body + bytes(max(0, length - 8))
+
+        async def drift_now():
             back = await link.request(T_TIME, b"", 4.0)
             if back is None or len(back) < 8:
-                continue
-            ahead = int.from_bytes(back[0:4], "little") - (_time.time() + offset)
-            print(f"  ack {'yes' if ack is not None else 'no'}; watch now {ahead:+.0f} s")
-            if 50 <= ahead <= 70:
-                found = label
+                return None
+            return int.from_bytes(back[0:4], "little") - (_time.time() + offset)
+
+        # 8, 10 and 12 bytes all came back code 11 on 9 Dec. Find the length
+        # it takes with the correct time, then prove it with a minute ahead.
+        found = None
+        for length in list(range(9, 25)) + [8]:
+            ack = await link.request(T_SET_TIME, payload(_time.time(), length), 3.0)
+            code = link.last_error
+            print(f"  {length:2d} bytes: " + ("accepted" if ack is not None else
+                                            f"code {code}" if code is not None else "silent"))
+            if ack is not None or (code is not None and code != 11):
+                found = length
                 break
-            if ack is not None:
-                print("  acknowledged but the clock did not move a minute")
         if found is None:
-            print("\nNo layout moved the clock. Re-sync the time with the Ollee app.")
+            print("\nNo length from 8 to 24 was taken. The set-time command needs a "
+                  "capture of the app's 'Sync clock now'.")
             return
-        print(f"\n0x23 sets the clock ({found}). Setting it right ...")
-        await link.request(T_SET_TIME, dict(layouts(_time.time()))[found], 4.0)
         await asyncio.sleep(1.0)
-        back = await link.request(T_TIME, b"", 4.0)
-        error = int.from_bytes(back[0:4], "little") - (_time.time() + offset)
-        print(f"Clock now {error:+.1f} s from this Deck.")
+        drift = await drift_now()
+        print(f"\n{found} bytes taken; clock now {drift:+.0f} s from this Deck"
+              if drift is not None else f"\n{found} bytes taken; no read back")
+        if drift is not None and abs(drift) > 30:
+            mode["local"] = True
+            await link.request(T_SET_TIME, payload(_time.time(), found), 4.0)
+            await asyncio.sleep(1.0)
+            drift = await drift_now()
+            print(f"  as local time instead: {drift:+.0f} s" if drift is not None else "")
+        kind = "local" if mode["local"] else "UTC"
+        print(f"Now one minute ahead ({kind} epoch + offset + zeros) ...")
+        await link.request(T_SET_TIME, payload(_time.time() + 60, found), 4.0)
+        await asyncio.sleep(1.0)
+        ahead = await drift_now()
+        print(f"  watch now {ahead:+.0f} s" + ("  -> 0x23 layout confirmed"
+              if ahead is not None and 50 <= ahead <= 70 else "  -> not confirmed")
+              if ahead is not None else "  no read back")
+        print("Setting it right ...")
+        await link.request(T_SET_TIME, payload(_time.time(), found), 4.0)
+        await asyncio.sleep(1.0)
+        error = await drift_now()
+        print(f"Clock now {error:+.1f} s from this Deck." if error is not None else "")
+        if error is None or abs(error) > 5:
+            print("!! The clock is off. Open the Ollee app: Time Settings > Sync clock now.")
+            _undo("Clock", "right", "OFF: use Sync clock now in the app")
     finally:
         await client.__aexit__(None, None, None)
 
@@ -1600,6 +1656,10 @@ async def cmd_stock(args):
 # plain: the bit is set when the setting is on.
 CONFIG_MAP = {
     "Night mode DND":           (0, 0x01),
+    # 9 Dec, tentative: set when Favorite shortcut went Hold L -> Double Press L.
+    "Favorite shortcut double press (?)": (0, 0x10),
+    # 9 Dec, tentative: cleared when LIGHT went Toggle -> 5 seconds.
+    "LIGHT toggle (?)":         (2, 0x01),
     "EL Bluetooth Safe Mode":   (0, 0x02),
     "Screen saver":             (0, 0x08),
     "Backlight tilt":           (1, 0x01),
@@ -2478,24 +2538,17 @@ RINGS_TO_PLAY = [1, 9, 14]
 # be confused between them, whichever encoding the watch uses: menu index,
 # or the value itself (seconds, hour, level). So one app visit maps two.
 # Read on 7 Dec: 02 1f 3b 0d | 00 00 00 05 ff 00 ff 00 00 00 00 98 00
+# Mapped by the 9 Dec visits: auto sleep (7), brightness (12), deep sleep
+# (14), the three volumes (15), weekday display (16); power profile is a
+# preset (it flipped Night DND, Motion and Auto sleep, and stored nothing of
+# its own); the timer is 0x2C. These visits settle what is left.
 SETTINGS6_VISITS = [
-    [("Time format: Toggle -> 24H", [(0, 2, "menu index"), (0, 1, "12h/24h")]),
-     ("Auto sleep period: 5 s -> 60 s", [(5, 60, "seconds"), (0, 3, "menu index")]),
-     ("Alarm volume: Max -> Level 3", [(7, 3, "level, Off = 0"), (0, 4, "menu index")])],
-    [("Weekday display: Weekday -> Month number", [(0, 2, "menu index")]),
-     ("Nightly deep sleep: Off -> 13:00",
-      [(0xFF, 13, "hour, ff = off"), (0, 14, "menu index"), (0, 13, "hour, 0 = off?")]),
-     ("Hourly chime and timer volume: Level 4 -> Level 6",
-      [(4, 6, "level, Off = 0"), (3, 1, "menu index")]),
-     ("Favorite shortcut: Hold L -> Double Press L", [(0, 1, "menu index")])],
-    [("LIGHT button: Toggle -> 5 seconds",
-      [(0xFF, 5, "seconds, ff = toggle"), (6, 4, "menu index"), (0, 5, "seconds, 0 = toggle")]),
-     ("Backlight brightness: Max -> Level 3", [(4, 3, "level, Off = 0"), (0, 1, "menu index")]),
-     ("System sounds volume: Level 1 -> Level 2",
-      [(1, 2, "level, Off = 0"), (2, 1, "menu index")])],
-    # Power profile may be a preset that flips several settings, so it goes
-    # alone with the timer (which is likely 0x2C, not the settings block).
-    [("Power profile: any other choice (note old -> new)", []),
+    [("Time format (Time Settings page; let it send): Toggle -> 24H",
+      [(0, 2, "menu index"), (0, 1, "12h/24h")]),
+     ("LIGHT button: 5 seconds -> 2 seconds", [(5, 2, "seconds"), (4, 2, "menu index")]),
+     ("Favorite shortcut: Double Press L -> Hold L", [(1, 0, "menu index")])],
+    [("Time format: 24H -> AM/PM", [(2, 1, "menu index"), (1, 0, "12h/24h")]),
+     ("LIGHT button: 2 seconds -> Hold only", [(2, 0, "seconds / menu index")]),
      ("Timer tab: change the timer length (note old -> new)", [])],
 ]
 SETTINGS_HINTS = {name: hints for visit in SETTINGS6_VISITS for name, hints in visit}
@@ -2544,6 +2597,16 @@ FAST_READS = SNAPSHOT_READS
 
 def _undo(what, was, now):
     S6_UNDO.append(f"{what}: was {was}, now {now}")
+
+
+S6_MEDIA = []    # screenshots and videos the run asked for, listed at the end
+
+
+def _media(what):
+    """Say plainly that a screenshot or video is wanted, and remember it."""
+    print(f"\n  [SCREENSHOT/VIDEO] {what}")
+    if what not in S6_MEDIA:
+        S6_MEDIA.append(what)
 
 
 def _json_load(path):
@@ -2724,6 +2787,7 @@ async def _w_faces(link, applied):
 async def s6_writes(address, args):
     """Every Deck write in one connection. No questions: `look` asks them."""
     applied = _json_load(APPLIED6)
+    S6["wrote"] = True
     client, link = await _open(address)
     try:
         for write in (_w_name, _w_time, _w_alarms, _w_databank, _w_faces):
@@ -2775,9 +2839,10 @@ async def s6_look(address, args):
               + ", ".join(str(r[0]) for r in shown) + f"; favourite IDs {favs}")
 
     print("\nOne tour of the watch. Answer as you go.")
-    typed = _ask(f"Start on the Clock face. Press M through every face until you "
-                 f"are back at the Clock, typing what each one shows, in order, "
-                 f"separated by commas ({len(shown)} expected):")
+    _media("VIDEO: from the Clock face, press M through every face and back to "
+           "the Clock (names the face IDs; typing them is optional)")
+    typed = _ask(f"Type what each face shows, in order, separated by commas "
+                 f"({len(shown)} expected), or v if the video covers it:")
     labels = [x.strip() for x in typed.split(",") if x.strip()]
     if shown and len(labels) == len(shown):
         print("Face IDs (M order = the order byte):")
@@ -2789,10 +2854,10 @@ async def s6_look(address, args):
          "ALARM on the Clock face: does the name tag say COBWEB?")
     _ask("World Time face: is it one hour later than before? (yes / no / "
          "what it shows):")
-    if alarms and len(alarms) == 33:
-        _ask(f"Alarm mode: what time does the main alarm show? (stored "
-             f"{alarms[3]:02d}:{alarms[4]:02d}):")
     if tests:
+        _media("SCREENSHOT: the watch showing databank entries "
+               + ", ".join(str(n) for n, _, _ in tests)
+               + ", and the app's Databank screen with the same entries")
         _ask("Databank: what do entries " + ", ".join(str(n) for n, _, _ in tests)
              + " show (" + ", ".join(f"{t!r} type {k}" for _, k, t in tests)
              + ")? Separate with commas; say if the long one scrolls:")
@@ -2857,6 +2922,7 @@ async def s6_buttons(address, args):
             tries = [t for t in REMOTE_TRIES if t[0][2] == 0]
             print("So the LIGHT codes are skipped.")
         print(f"0x38 takes three bytes. 00 03 00 went to the Clock. {len(tries)} more tries.")
+        _media("VIDEO (optional): the watch while the button codes are sent")
         _ask("Put the watch on the Clock face, then Enter:")
         for payload, label in tries:
             ack = await link.request(T_REMOTE, payload, 4.0)
@@ -2897,9 +2963,11 @@ async def s6_app(address, args):
 
 def _app_questions(number):
     """While the app is open on the first visit: how it reads the Deck's writes."""
-    if number != 1:
+    if number != 1 or not S6.get("wrote"):
         return
     print("\n  While the app is open (before swiping it away), from what it shows:")
+    _media("SCREENSHOT: the app's Databank screen (types and texts of the test "
+           "entries) and its Faces screen")
     _ask("Databank entries 7-9: which type does the app give each, and the full "
          "text? e.g. 'reminder TYPE 4, password TYPE 5, none ABCDEFGHIJKLMNOPQRST':")
     _ask("Anything else looking different in the app? Alarms (main 1 min later, "
@@ -3050,6 +3118,10 @@ async def cmd_session6(args):
         print("=" * 60)
         for title, outcome in results:
             print(f"  {title:<60} {outcome}")
+        if S6_MEDIA:
+            print("\nScreenshots / videos to send with this report:")
+            for n, what in enumerate(S6_MEDIA, start=1):
+                print(f"  {n}. {what}")
         if S6_UNDO:
             print("\nChanged by the Deck (put back in the app if you want them back):")
             for line in S6_UNDO:
