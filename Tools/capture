@@ -1,0 +1,40 @@
+#!/bin/sh
+# Record the official Ollee app talking to the watch, or dig the firmware
+# out of a copy of the app. Nothing here talks to the watch.
+#
+#   Tools/capture                  guided live capture, iPhone over USB
+#   Tools/capture decode FILE      decode a .pklg / sysdiagnose .tar.gz / btsnoop
+#   Tools/capture firmware FILE    find the firmware in an .apk / .apkm / .ipa
+cd "$(dirname "$0")/.." || exit 1
+git pull -q 2>/dev/null || echo "(git pull failed; running the copy you have)"
+PY=./venv/bin/python
+[ -x "$PY" ] || PY=python3
+
+case "$1" in
+  decode)   shift; exec "$PY" Tools/ollee_capture.py decode "$@" ;;
+  firmware) shift; exec "$PY" Tools/ollee_firmware.py "$@" ;;
+esac
+
+PMD="$HOME/pmd3/bin/pymobiledevice3"
+if [ ! -x "$PMD" ]; then
+  echo "First run: installing pymobiledevice3 into ~/pmd3 (a few minutes, once)..."
+  python3 -m venv "$HOME/pmd3" && "$HOME/pmd3/bin/pip" install -q pymobiledevice3 \
+    || { echo "!! Install failed (see above). Use the no-USB route instead."; exit 1; }
+fi
+
+if [ ! -S /run/usbmuxd ] && [ ! -S /var/run/usbmuxd ]; then
+  if command -v usbmuxd >/dev/null 2>&1; then
+    echo "Plug the iPhone in by USB and unlock it, then press Enter."
+    read -r _
+  fi
+  if [ ! -S /run/usbmuxd ] && [ ! -S /var/run/usbmuxd ]; then
+    echo "!! usbmuxd (the service Linux uses to talk to iPhones) isn't running."
+    command -v usbmuxd >/dev/null 2>&1 || echo "   It isn't installed on this Deck."
+    echo "   Either install it (see the instructions Claude gave you), or use the"
+    echo "   no-USB route: do the checklist on the phone, take a sysdiagnose, then"
+    echo "   Tools/capture decode ~/Downloads/sysdiagnose_....tar.gz"
+    exit 1
+  fi
+fi
+
+exec "$PY" Tools/ollee_capture.py live --pmd "$PMD" "$@"
